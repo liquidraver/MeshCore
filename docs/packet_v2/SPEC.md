@@ -1,13 +1,22 @@
 # MeshCore packet v2
 
-> **Status:** draft 0.3, 2026-12-19. Design only: no code, no test vectors, no review yet.
+> **Status:** draft 0.4, 2026-12-22. Design only: no code and no test vectors yet. The pair rules of section 13 were
+> checked with a model (loss, reboots, lost state, replays), not on hardware.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
-> **What changed since draft 0.2:** there is no handshake any more. Two nodes start talking at once, and their
-> keys move forward inside the messages themselves (section 13), following nextgens' MeshCore-cryptosim
-> proposal: epochs, a staggered ratchet with 3XDH, the next one-time keys spread over the messages with a
-> fountain code, and synthetic-IV encryption. The post-quantum part is now MIKE, an isogeny key exchange mixed
-> into every second epoch beside X25519 (section 19), instead of ML-KEM. The kinds `HS1` and `HS2` are gone.
+> **What changed since draft 0.3:**
+> - *Pairs no longer get stuck.* A node says it holds the peer's next key only once that key is on flash; both
+>   sides may move to a new epoch at the same time; a node that lost its pair state has a way back (13.5, 13.7, 17).
+> - *One-way conversations move forward too*: a direct `ACK` carries 2 bytes of the next key (15).
+> - *Post-quantum on its own axis* (19), as nextgens suggested: MIKE no longer makes every second round larger, which on
+>   the link of section 2 costs 37 % less key airtime. MIKE now also proves who the other side is, without extra bytes.
+> - *Messages have an id* that stays the same in every retry, so a command never runs twice and a lost
+>   acknowledgement can be answered better (14, 15).
+> - *Smaller*: the `hint` byte in `DATA` and four stored keys are gone; an answer travels in the same packet as the
+>   path (13.2, 13.3, 15).
+> - *Corrected claims* on forward secrecy and healing, and a rule for where random numbers come from (11, 13.1).
+> - *No downgrade*: a contact switches to v2 after a confirmed round trip, without extra packets, and after the first
+>   ratchet it is pinned: version 1 from it is refused (24).
 
 ## How to read this document
 
@@ -38,14 +47,16 @@ speaks both keeps two separate stacks side by side (section 24).
 
 ## 2. Goals and non-goals
 
-**In short:** everything a node acts on is authenticated, replays fail by design, keys keep moving forward while
-two nodes talk, no packet is spent on it, and the code stays small.
+**In short:** everything a node acts on is authenticated, replays fail, keys keep moving forward while two nodes
+talk, no packet is spent on it, and the code stays small.
 
 1. **Every packet a node acts on is authenticated**, by a 64-bit *tag* or a signature, and every byte that
-   decides how it is handled (kind, route, scope, length, inner type) is covered. The only exceptions are the
-   diagnostics: trace and discovery (sections 9 and 10), whose results never feed a decision.
-2. **Replays fail by construction**: every message has its own key from its *epoch* and its number, a window
-   refuses repeats, old epoch keys are deleted, and every answer is bound to its question.
+   decides how it is handled (kind, route, scope, length, inner type) is covered. The exceptions are the
+   diagnostics, trace and discovery (sections 9 and 10), whose results never feed a decision, and the route and
+   scope of an advert (section 12), so that an advert can be passed on.
+2. **Replays fail**: every message has its own key from its *epoch* and its number, a window refuses repeats, old
+   epoch keys are deleted, and every answer is bound to its question. What is left after a reboot is listed in
+   section 20.
 3. **Forward secrecy and healing after a compromise** for everything between two nodes: while they talk, their
    keys move to a new epoch built from fresh one-time keys of both sides, and the old keys are deleted. Where
    both ends support it, a post-quantum exchange is mixed in as well (section 19).
@@ -60,6 +71,20 @@ two nodes talk, no packet is spent on it, and the code stays small.
 
 **Non-goals:** authenticating the path against relays (impossible: relays share no key with the endpoints,
 section 23), hiding packet length, hiding that a node transmits.
+
+**The link this is designed for.** Airtime and loss decide most choices here, so they are based on a real link: two
+companions 5 to 8 hops apart on a busy mesh (SF7, 62.5 kHz, coding rate 4/8), 32 messages, 131 attempts.
+
+| Per attempt | Arrived |
+|---|---|
+| direct text | 42 % one way, 25 % the other |
+| flooded text | 88 % |
+| path reply to a flooded text that arrived | 69 % |
+| direct `ACK` for a direct text that arrived | 34 % |
+
+One flood was repeated by at least 75 relays, a message took about four attempts, and a flood's round trip took 8 to
+15 seconds. So a byte in a flood costs about ten times a byte in a direct packet, and anything that needs
+one particular packet to arrive fails often.
 
 ## 3. v2 at a glance
 
@@ -88,29 +113,30 @@ The largest packet is 254 bytes, inside LoRa's 255. Section 6 has every field.
 | Kind | What it is for | Size of body |
 |---|---|---|
 | `ADVERT` | a node announces itself (signed) | 100 + data |
-| `DATA` | everything between two nodes: texts, requests, logins, CLI, room posts | content + 16 |
-| `ACK` | "message received", only the two ends can make it | 8 |
+| `DATA` | everything between two nodes: texts, requests, logins, CLI, room posts | content + 15 |
+| `ACK` | "message received", only the two ends can make it | 10 |
 | `ANON`, `ANON_RE` | a question to a server without logging in, and its answer; also a first introduction | content + 41, + 16 |
 | `GROUP` | a channel post | content + 18 |
 | `TRACE` | a link probe that collects SNR per hop | 5 + route |
-| `CONTROL` | "neighbours, please introduce yourselves" | 1 |
+| `CONTROL` | "neighbours, please introduce yourselves" | 3 |
 
 ### Who does what
 
 - **Relays** check the checksum, drop duplicates, apply the hop limit and the region scope, and forward. They
   never decrypt anything and hold no keys (Part B).
 - **Endpoints** (companions, room servers, repeaters when you talk to them) keep a small *pair state* per
-  contact. Each message has its own key; each message also carries 2 bytes of the sender's next one-time key.
-  Once both sides hold the other's next key, they move to a new epoch with fresh keys (Part C).
+  contact. Each message has its own key; each message, and each direct acknowledgement, also carries 2 bytes of the
+  sender's next one-time key. Once both sides hold the other's next key, they move to a new epoch with fresh keys
+  (Part C).
 - **Channels** keep today's model, a shared key; every post carries an 8-byte tag, a timestamp and a nonce
   against replays, and can optionally be signed by its sender (section 18).
-- **Version 1 stays.** A node talks v2 to contacts that have shown they speak it, and v1 to everyone else
-  (section 24).
+- **Version 1 stays** for everyone who does not speak v2. A contact that does is switched once v2 works both ways, and
+  soon after that nothing in version 1 is accepted from it any more (section 24).
 
 ## 4. A message from Alice to Bob, step by step
 
 **In short:** Alice learns Bob's key from his advert and sends at once; the first answer tells her the route;
-after a few messages each way, the pair moves to a fresh epoch without any extra packet.
+after some messages, the pair moves to a fresh epoch without any extra packet.
 
 ```
  Alice                                              Bob
@@ -118,24 +144,26 @@ after a few messages each way, the pair moves to a fresh epoch without any extra
    | <-------------- ADVERT (signed) ---------------- |  1. Bob's key, name and role
    |                                                  |
    | --------------- DATA: TEXT, epoch 0, n = 0 ----> |  2. keys from both identities; by flood
-   | <-------------- DATA: PATH, epoch 0, n = 0 ----- |  3. "your route to me" + the ACK
+   | <-------------- DATA: PATH, epoch 0, n = 0 ----- |  3. "your route to me", and "received"; by flood
+   | --------------- DATA: PATH, epoch 0, n = 1 ----> |  4. "and your route to me"; direct
    |                                                  |
-   | --------------- DATA: TEXT, epoch 0, n = 1 ----> |  4. direct; 2 bytes of Alice's next key ride along
-   | <-------------- ACK (8 bytes) ------------------ |
-   |                 ... messages both ways ...       |
-   | --------------- DATA: TEXT, epoch 1, n = 0 ----> |  5. both next keys known: a fresh epoch
+   | --------------- DATA: TEXT, epoch 0, n = 2 ----> |  5. direct; 2 bytes of Alice's next key ride along
+   | <-------------- ACK ---------------------------- |     and 2 bytes of Bob's next key come back
+   |                 ... more messages ...            |
+   | --------------- DATA: TEXT, epoch 1, n = 0 ----> |  6. both next keys known: a fresh epoch
 ```
 
-1. Bob's advert is signed over every byte, so Alice knows the key really is Bob's (section 12).
+1. Bob's advert is signed, so Alice knows the key really is Bob's (section 12).
 2. Alice and Bob each derive the same *epoch 0* keys from their two identity keys, with no packet exchanged.
    Alice sends her first message at once, by flood because she has no route yet (section 13.2).
-3. A message that came by flood is answered with a `PATH` packet that carries both the route and the
-   acknowledgement (section 15).
-4. Every message carries 2 bytes of its sender's next one-time key, coded so that any 16 received messages are
-   enough to rebuild it, whichever were lost (13.4).
-5. Once Alice holds Bob's next key and has seen that Bob holds hers, she moves to epoch 1: its keys come from
+3. A message that came by flood is answered with a `PATH` packet that carries the route and the
+   acknowledgement together (section 15).
+4. Alice returns the route Bob's answer took, so Bob can reach her directly too.
+5. Every message, and every direct `ACK`, carries 2 bytes of its sender's next one-time key, coded so that 16 of them
+   are enough to rebuild it, whichever were lost (13.4).
+6. Once Alice holds Bob's next key and has seen that Bob holds hers, she moves to epoch 1: its keys come from
    three fresh Diffie-Hellman values, and the keys of epoch 0 are deleted (13.5). Bob follows when her first
-   epoch 1 message opens. From then on, a key stolen later no longer opens what was sent before.
+   epoch 1 message opens. From then on, a key stolen later no longer opens what was sent in epoch 0.
 
 ## 5. Terms used in this document
 
@@ -151,15 +179,18 @@ after a few messages each way, the pair moves to a fresh epoch without any extra
 | pair state | the keys and counters two endpoints keep for each other; on flash |
 | epoch | one generation of a pair's keys; the pair moves to the next while it talks |
 | candidate | a node's next one-time key, sent piece by piece inside its messages |
+| message id | 4 bytes that stay the same in every retry of a message |
+| introduction | how a client starts, or starts again, a pair with a server that does not know it |
 | ratchet | the step to a new epoch; old keys are deleted |
 | pair id | 2 bytes that tell a receiver which pair a `DATA` packet belongs to; new every epoch |
 | inner type | the first byte inside an encrypted `DATA` packet: text, request, login, ... |
 | tag | the 8-byte authentication code that proves a packet was made by a key holder and not changed |
 | nonce | a value that must never repeat under the same key |
-| hint | a 1-byte prefix of a public key, used only to skip packets that are not yours |
+| hint | the first byte of a public key, used only to skip packets that are not yours |
 | forward secrecy | a key stolen later does not open messages recorded earlier |
 | post-compromise security | after a key is stolen, the pair heals once fresh keys have been exchanged |
 | replay | an old packet recorded and sent again |
+| pinned | a contact from which only v2 is accepted, and to which only v2 is sent |
 | duplicate table | the list relays keep of packets they have already forwarded |
 
 ---
@@ -197,8 +228,9 @@ Kinds are listed in section 6.4.
 ### 6.2 The other fields
 
 - **`scope`**: the region code(s), section 8. Relays never change it.
-- **`plen`**: bits 5..0 are the hop count, bits 7..6 the hash size minus one. A path with hops uses hashes of
-  **2 to 4 bytes**; a 1-byte hash is dropped (except in `TRACE`, section 9). The path is at most 64 bytes, so at
+- **`plen`**: bits 5..0 are the hop count, bits 7..6 the hash size minus one. A flood, and any path
+  with hops, uses hashes of **2 to 4 bytes**; a 1-byte hash size is dropped (except in `TRACE`, section 9). A direct
+  packet without hops has `plen` = 0. The path is at most 64 bytes, so at
   most 32 hops with 2-byte hashes.
 - **`path`**: the only field a relay changes.
 - **`body`**: the kind's content (6.4).
@@ -206,8 +238,9 @@ Kinds are listed in section 6.4.
   `hdr ‖ scope ‖ plen ‖ path ‖ body`. It catches every error of up to three flipped bits at this length, so a
   copy the radio damaged without noticing is dropped instead of being relayed as a new packet.
 
-`hdr ‖ scope` is called **`H`** in the rest of the document. Every tag and signature covers `H` and the whole
-body, so kind, route and scope cannot be changed without the packet failing at its receiver.
+`hdr ‖ scope` is called **`H`** in the rest of the document. Every tag covers `H` and the whole body, so kind,
+route and scope cannot be changed without the packet failing at its receiver. The one exception is the advert,
+whose signature leaves out route and scope so that it can be passed on (section 12).
 
 ### 6.3 Sizes
 
@@ -221,14 +254,15 @@ body, so kind, route and scope cannot be changed without the packet failing at i
 | Kind | Name | Body | Length | Section |
 |---|---|---|---|---|
 | 0 | `ADVERT` | `S ‖ ts4 ‖ sig64 ‖ data` | 100 + data (data at most 84) | 12 |
-| 1 | `DATA` | `pid2 ‖ ad ‖ C ‖ T8` | content + 16 (+ 18 in a post-quantum round) | 13 |
-| 2 | `ACK` | `ack8` | 8 | 15 |
+| 1 | `DATA` | `pid2 ‖ ad ‖ C ‖ T8` | content + 15 | 13 |
+| 2 | `ACK` | `fec2 ‖ ack8` | 10 | 15 |
 | 3 | `ANON` | `hint(R) ‖ E ‖ C ‖ T8` | content + 41 | 17 |
 | 4 | `ANON_RE` | `rid4 ‖ r4 ‖ C ‖ T8` | content + 16 | 17 |
 | 5 | `GROUP` | `chan2 ‖ ts4 ‖ r4 ‖ C ‖ T8` | content + 18 | 18 |
 | 6 | `TRACE` | `tag4 ‖ flags ‖ route` | 5 + route | 9 |
-| 7 | `CONTROL` | `want` | 1 | 10 |
-| 8..15 | reserved | dropped | | |
+| 7 | `CONTROL` | `want ‖ tag2` | 3 | 10 |
+| 8..11 | reserved | forwarded by relays, ignored by endpoints (section 7) | | |
+| 12..15 | reserved | dropped | | |
 
 There is no separate request, response, path return, login or CLI packet: each is an *inner type* of `DATA`
 (section 14). An observer sees that two nodes exchange packets, not what they are.
@@ -240,19 +274,24 @@ except adverts, traces and discovery.
 
 A relay handles each received v2 packet in this order:
 
-1. **Drop** it if any of these holds: unknown kind; bad `chk`; a 1-byte path hash; a route-3 count outside 2 to
-   4; a region code `0x0000` or `0xFFFF`; `scope ‖ body` longer than 186 bytes. The `chk` check comes before the
-   duplicate check, so a damaged copy is neither delivered nor relayed as new.
+1. **Drop** it if any of these holds: kind 12 to 15; bad `chk`; a 1-byte path hash size on a flood or on a path with
+   hops (`TRACE` excepted); a route-3 count outside 2 to 4; a region code `0x0000` or `0xFFFF`; `scope ‖ body` longer
+   than 186 bytes. The `chk` check comes before the duplicate check, so a damaged copy is neither delivered nor
+   relayed as new.
 2. **Duplicates:** look the packet up in the existing duplicate table by
    ```
    dup = KDF("dup", H with the route bits cleared, body; 8)
    ```
-   The path is left out, so the same packet arriving by two routes is one packet. (`TRACE` adds its leg,
-   section 9.)
-3. **Forward** as MeshCore does today: flood and direct forwarding, the hop limit, and the region rules of
+   The path is left out, so the same packet arriving by two routes is one packet. For an `ADVERT` the scope is left
+   out as well, because its signature does not cover it: one advert stays one packet whatever its scope. (`TRACE`
+   adds its leg, section 9.)
+3. **Adverts:** verify the signature, as MeshCore relays do today, and drop the advert if it fails.
+4. **Forward** as MeshCore does today: flood and direct forwarding, the hop limit, and the region rules of
    section 8. A relay that writes the path recomputes `chk`.
 
-`ADVERT`, `TRACE` and `CONTROL` are also processed as a node does (sections 9, 10, 12).
+`ADVERT`, `TRACE` and `CONTROL` are also processed as a node does (sections 9, 10, 12). Kinds 8 to 11 are forwarded
+like any other kind although nobody uses them yet, so that a kind added later does not need every relay to be
+updated first; an endpoint ignores them.
 
 ## 8. Region scope
 
@@ -313,19 +352,26 @@ A node that receives a trace with `i < 2L - 1`:
 
 At `i = 2L - 1` the trace is back, and the sender matches `tag4`.
 
-A relay listed twice on one leg forwards only the first time, so the trace dies there: it can neither loop nor
-make the same relays answer each other. One trace costs at most `2L - 1` transmissions, at most two per relay,
-the same as a message out and its reply back along that route. Nothing in a trace is authenticated: its SNR
-values are a diagnostic and never feed route choice.
+A relay listed twice on one leg forwards only the first time, so the trace dies there: it can neither loop nor make
+the same relays answer each other. One trace costs at most `2L` transmissions, the sender's included, and at most
+two per relay, about the same as a message out and its reply back along that route. Nothing in a trace is
+authenticated: its SNR values are a diagnostic and never feed route choice.
 
 ## 10. Discovery
 
-**In short:** "neighbours, please introduce yourselves"; they answer with their normal signed advert.
+**In short:** "neighbours, please introduce yourselves"; they answer with their normal signed advert, which also
+says how well they heard the question.
 
-`CONTROL` is sent direct with an empty path and is never forwarded. Its one-byte body `want` has bit `r` set for
-each role `r` (section 12) the sender is looking for. A node of such a role answers with its `ADVERT`, sent
+```
+body = want ‖ tag2
+```
+
+`CONTROL` is sent direct with an empty path and is never forwarded. `want` has bit `r` set for each role `r`
+(section 12) the sender is looking for; `tag2` is random. A node of such a role answers with its `ADVERT`, sent
 direct with an empty path, after a random delay of up to `T_DISC_J`, and at most once per `T_DISC` however many
-requests arrive. The answer is signed like any advert, so nothing new is needed to trust it.
+requests arrive. That advert carries the field `HEARD` (section 12): the request's `tag2` and the SNR it arrived
+with, so the asker learns the link in both directions, as today. The answer is signed like any advert, so nothing
+new is needed to trust it.
 
 ---
 
@@ -344,47 +390,59 @@ MeshCore already uses, and MIKE for the post-quantum part.
 | `ts4`, `r4`, `T8`, ... | the digit is the length in bytes |
 | `KDF(label, x1, x2, ...; n)` | Ascon-CXOF128 (NIST SP 800-232) with customization string `"mcv2/" ‖ label`, over the inputs each prefixed by its length as one byte; output `n` bytes |
 | `SIV(k, ad, p)` | encryption with a synthetic IV: `T8 = KDF("siv", k, ad, p; 8)`, `C = p ⊕ KDF("stream", k, T8; len(p))`; returns `C ‖ T8`. Opening recomputes `T8` from the decrypted `p` and compares |
-| `X25519`, Ed25519 | as MeshCore uses them (vendored Monocypher) |
-| `MIKE.keygen`, `MIKE.dh` | the MIKE key exchange, level I parameters (section 19) |
+| `X25519`, Ed25519 | the curve and the identity keys MeshCore uses today; the implementation is a vendored, reviewed library (Monocypher is proposed) in place of today's `lib/ed25519` |
+| `MIKE.keygen`, `MIKE.dh`, `mdh` | the MIKE key exchange, level I parameters, and the form in which it is used (section 19) |
+| `I_X`, `i_X` | node X's long-term MIKE identity key, public and private (section 19) |
 | `S_X` | node X's Ed25519 public key (its identity) |
 | `A_X`, `a_X` | the Montgomery form of `S_X`, and X's X25519 scalar (the first 32 bytes of its expanded private key) |
+| `sign_X(m)` | the Ed25519 signature of `m` with X's identity key |
 | `hint(X)` | `S_X[0:1]`: a 1-byte lookup hint, never authentication |
-| `generate(n)` | `n` bytes from the node's generator: an Ascon sponge whose state is kept across reboots and mixed at every ratchet (13.5) |
+| `generate(n)` | `n` bytes from the node's random generator, see below |
+
+**Random numbers.** The generator is an Ascon sponge whose state is kept across reboots. It is seeded on first boot
+with at least 32 bytes from the hardware: the chip's random number generator, or radio noise where a chip has none.
+Before every one-time key pair (13.5) and every `e` (section 17) it absorbs at least 16 fresh bytes from the same
+source, and it is mixed at every ratchet (13.5). The fresh bytes are not optional: the state is on flash next to the
+keys, so without them someone who copied the flash could compute every later key.
 
 Rules that apply everywhere:
 
 - Every key given to `SIV` is meant for one plaintext only. If a key is ever used twice (a counter lost in a
   reboot), `SIV` reveals only whether the two plaintexts were equal, nothing else.
-- Every X25519 result is compared with `0^32`; on a match the operation is abandoned silently.
-- Time values marked "flood RTT" in section 21 come from the LoRa preset, as MeshCore computes its timeouts.
+- Every X25519 result is compared with `0^32`; on a match the operation is abandoned silently. MIKE has its own checks
+  (section 19).
+- Time values marked "flood RTT" in section 21 come from the LoRa preset.
 
 ## 12. Adverts
 
-**In short:** a node's signed self-introduction. The signature covers the whole packet, and fields are labelled
+**In short:** a node's signed self-introduction. The signature covers the whole content, and fields are labelled
 so new ones can be added later.
 
 ```
 body = S ‖ ts4 ‖ sig64 ‖ data
-sig  = Ed25519.sign(a_S, H ‖ S ‖ ts4 ‖ data)
+sig  = sign_S(hdr with the route bits cleared ‖ S ‖ ts4 ‖ data)
 ```
 
-The signature covers the header and the whole body: a byte appended, removed or changed fails it, and so does a
-changed kind or scope. A receiver accepts an advert only if the signature verifies and `ts` is greater than the
-last accepted `ts` for `S`. A node signs each advert it sends anew, with the current `ts`.
+The signature covers the kind and the whole body: a byte appended, removed or changed fails it. It leaves out the
+route and the scope, so a stored advert can be passed on, as MeshCore does today when a user shares a contact with a
+neighbour or exports it as a link. A receiver accepts an advert only if the signature verifies and `ts` is greater
+than the last accepted `ts` for `S`. A node signs each advert it sends anew, with the current `ts`.
 
 `data` is one flags byte, then fields written as `type(1) ‖ len(1) ‖ value`:
 
 | Flags bits | Meaning |
 |---|---|
 | 1..0 | role: 0 companion, 1 repeater, 2 room server, 3 sensor |
-| 2 | `FWD`: forwards v2 packets |
-| 3 | `PQ`: takes part in post-quantum rounds (section 19) |
-| 7..4 | reserved, 0 |
+| 2 | `FWD`: forwards v2 packets (for display; no rule depends on it) |
+| 3 | `PQ`: takes part in the post-quantum exchange (section 19) |
+| 4 | `V2O`: accepts only v2 (section 24) |
+| 7..5 | reserved, 0 |
 
 | Field type | Value |
 |---|---|
 | 1 `NAME` | UTF-8, at most 32 bytes |
 | 2 `POS` | latitude `LE32`, longitude `LE32`, signed, in 10^-6 degrees |
+| 3 `HEARD` | only in an answer to `CONTROL`: `tag2`, then the SNR of the request in quarter dB, signed (section 10) |
 | others | reserved; a receiver skips a field whose type it does not know |
 
 ## 13. Conversations between two nodes
@@ -400,47 +458,68 @@ to a new epoch with fresh keys, and delete the old ones.
 
 | Property | Where it comes from |
 |---|---|
-| No extra packets | the next one-time keys travel in 2 bytes of every `DATA`, fountain-coded (13.4) |
-| Works on lossy links | any 16 received messages rebuild a 32-byte key, whichever were lost |
-| Authentication | the 8-byte tag on every message, and both identities mixed into every new epoch (3XDH, 13.5) |
-| Forward secrecy | an epoch's keys are deleted after the next ratchet; a key stolen later opens nothing before it |
-| Healing after a compromise | every ratchet mixes fresh one-time keys from both sides; a thief who stole the state loses the conversation once one ratchet passes without them |
+| No extra packets | the next one-time keys travel in 2 bytes of every `DATA` and every direct `ACK`, fountain-coded (13.4) |
+| Works on lossy links | 16 received pieces rebuild a 32-byte key, whichever were lost |
+| Authentication | the 8-byte tag on every message, and both identities mixed into every new epoch (3XDH, 13.5); with MIKE identities as well where both sides support it (section 19) |
+| Forward secrecy | an epoch's keys are deleted after the next ratchet |
+| Healing after a compromise | every ratchet mixes fresh one-time keys from both sides |
 | Replay protection | one key per message from its epoch and number, a window per epoch (13.3) |
 
-Forward secrecy is *eventual*: it moves with the conversation, not with the clock. A pair that exchanges a few
-messages moves to a new epoch; a pair that stays silent keeps its keys until it talks again. Messages of
-epoch 0 rely on the identity keys alone (13.2, and section 27).
+What a thief gets who copies a node's flash, exactly:
+
+- **Before the theft:** the messages of the current epoch, both ways, and those received in the previous epoch.
+  Nothing older.
+- **After the theft:** everything until the *second* ratchet. The first one still uses the one-time key that was
+  on flash; the second uses one drawn after the theft from fresh hardware randomness (section 11). A thief who
+  also takes part in the conversation while it lasts can stay in it.
+
+Forward secrecy is *eventual*: it moves with the conversation, not with the clock. A pair that stays silent keeps its
+keys until it talks again. Messages of epoch 0 rely on the identity keys alone (13.2, 23).
+
+**How long epoch 0 lasts.** On a clean link, about 16 messages, because each message and its `ACK` carry one piece
+each way. On the lossy link of section 2 the pair reaches epoch 1 sooner, because every retry and every path reply
+carries another piece: replaying 211 real chat messages with that link's losses, the first ratchet came after about
+7 messages, and in a purely one-way conversation after about 16. Sending the whole key in the first message instead
+would save about five messages, but it adds 30 bytes to two floods: some 22 seconds of airtime across that mesh for
+every new contact, against 1.4 seconds for the 2-byte pieces.
 
 ### 13.2 Pair state
 
-**In short:** each node keeps, per contact, about 250 bytes of keys and counters on flash; epoch 0 comes from
-the two identity keys, so the first message needs no exchange.
+**In short:** each node keeps, per contact it has talked to, 140 bytes of keys and counters on flash; epoch 0
+comes from the two identity keys, so the first message needs no exchange.
 
 | Field | Bytes | Meaning |
 |---|---|---|
-| `RK` | 32 | the epoch's root key |
+| `RK` | 32 | the epoch's root key; both chain keys are derived from it |
 | `CKr_prev` | 32 | the receive chain of the previous epoch, for late packets |
-| `c`, `C` | 32, 32 | own current one-time key pair |
-| `c'`, `C'` | 32, 32 | own candidate (the next one-time key pair) |
-| `C_peer` | 32 | the peer's current one-time public key |
+| `c'` | 32 | own candidate: the private half of the next one-time key (`C'` is computed from it) |
 | `C'_peer` | 32 | the peer's candidate, once decoded |
 | `epoch` | 1 | the current epoch number |
 | `n_send` | 2 | own message number in this epoch |
 | windows | 2 × 4 | receive windows of the current and previous epoch (13.3) |
 | flags | 1 | `PEER_CAND` (peer's candidate decoded), `PEER_ACKED` (peer has decoded ours) |
 
-A pair in a post-quantum round adds its MIKE keys (section 19). The state is written to flash at every ratchet
-and as 13.7 says for the counters. The decoder of 13.4 is kept in RAM, only for pairs that are mid-round.
+A pair that takes part in the post-quantum exchange adds 141 bytes (section 19). The state is created, with a
+first candidate, when the first message to or from the contact is handled, and is on flash before that candidate's
+first piece is sent. In RAM a node needs only the pair ids it expects (at most 6 bytes per contact) and, for pairs
+in the middle of an exchange, the pieces collected so far (13.4); the rest can be read from flash when a pair id
+matches.
 
-**Epoch 0.** For a pair `X`, `Y` whose identity keys sort as `S_lo < S_hi` (as byte strings):
+**How many pairs.** A node reserves flash for `N_PAIR` pairs when it is built, so that a pair's state always has its
+place. When all places are taken, a companion starts no new pair and drops none: a new contact simply stays on
+version 1 (section 24), until the user deletes a contact that has a pair. A server drops its oldest client, as
+today; that client introduces itself again (13.7).
+
+**Epoch 0.** For a pair `X`, `Y`:
 
 ```
 RK_0 = KDF("boot", X25519(a_X, A_Y), S_lo, S_hi; 32)
 ```
 
-Both sides start with `c = a_X` and `C_peer = A_Y` (the identity keys stand in as the first one-time keys) and
-generate a first candidate. The chain of the node with `S_lo` is `KDF("ck.lo", RK_0; 32)`, the other's
-`KDF("ck.hi", RK_0; 32)`. Epoch 0 happens once per pair.
+`S_lo` and `S_hi` are the two identity keys, sorted as byte strings. In **every** epoch the send chain of the node
+with `S_lo` is `KDF("ck.lo", RK; 32)` and the other's is `KDF("ck.hi", RK; 32)`. Epoch 0 from the identity keys
+happens once per pair; a pair that must start again does so as in 13.7. A client's pair with a server starts from an
+introduction instead (section 17).
 
 ### 13.3 Data
 
@@ -451,9 +530,8 @@ key and a tag; its key comes from the epoch's chain and its number.
 k_n   = KDF("msg", CK_s, LE16(n); 32)         key of message n under the sender's chain CK_s
 pid   = KDF("pid", CK_s; 2)                   the sender's pair id for this epoch
 
-ad    = fe ‖ LE16(n) ‖ hint ‖ fec
+ad    = fe ‖ LE16(n) ‖ fec
 body  = pid2 ‖ ad ‖ SIV(k_n, H ‖ pid2 ‖ ad, inner)
-ack8  = KDF("ack", k_n; 8)                    the acknowledgement for message n
 ```
 
 | Field | Bytes | Meaning |
@@ -461,17 +539,19 @@ ack8  = KDF("ack", k_n; 8)                    the acknowledgement for message n
 | `pid2` | 2 | which pair this is, for the receiver; changes every epoch |
 | `fe` | 1 | bits 3..0 the epoch, bits 7..4 flags |
 | `n` | 2 | the sender's message number in this epoch, from 0 |
-| `hint` | 1 | the first byte of the sender's candidate `C'` (identifies the round, 13.4) |
-| `fec` | 2, or 4 with `WIDE` | one or two coded symbols of the candidate (13.4) |
+| `fec` | 2 | one coded piece of the sender's candidate or of its MIKE key (13.4, 19) |
 
 | `fe` flag | Meaning |
 |---|---|
-| bit 4 `ACKC` | "I have decoded your candidate for this epoch" |
-| bit 5 `WIDE` | `fec` is 4 bytes: the candidate carries a MIKE key (section 19) |
-| bits 7..6 | reserved, 0 |
+| bit 4 `ACKC` | "I hold your candidate for this epoch" (13.5) |
+| bit 5 `PQH` | about the peer's MIKE key (section 19) |
+| bit 6 `MK` | the piece in `fec` belongs to the sender's MIKE key, not to its candidate (section 19) |
+| bit 7 `V2O` | "I accept only v2 from you" (section 24) |
 
 Epoch numbers: `0` is epoch 0 only; `1` to `14` are the active epochs, and the one after `14` is `1`; `15` is
-never sent. `pid2` is our addition to the cryptosim format (which does not address pairs).
+never sent. Two differences from the cryptosim format: `pid2` is added, because that format does not address
+pairs, and its `hint` byte is left out, because a node has exactly one candidate per epoch, so the epoch already
+names it.
 
 The receiver:
 
@@ -479,39 +559,42 @@ The receiver:
    lookup only, and a collision just means one more tag to check;
 2. derives `k_n` and opens the `SIV`; on failure drops the packet and changes nothing;
 3. refuses `n` below the epoch's window of `N_WIN` numbers or already marked in it, then marks it;
-4. only then takes in the `fec` symbols and the `ACKC` flag (13.4, 13.5).
+4. only then takes in the `fec` pieces and the `ACKC` flag (13.4, 13.5), and handles the message (section 14).
 
 The chain key stays for the whole epoch and each `k_n` is derived from it directly, so lost or reordered
 packets need no stored keys. The chain is deleted at the ratchet after next (13.5).
 
 ### 13.4 The next key, a little in every message
 
-**In short:** the sender's candidate is cut into 16 symbols of 2 bytes; each message carries one, coded so that
-any 16 messages that arrive give the whole key back.
+**In short:** the sender's candidate is cut into 16 symbols of 2 bytes; each message and each direct `ACK` carries one
+coded piece, and any 16 pieces that arrive (rarely 17) give the whole key back.
 
-- The candidate block is `C'` (32 bytes, `K = 16` symbols), or `C' ‖ M'` (112 bytes, `K = 56` symbols) in a
-  post-quantum round (section 19), where `WIDE` sends two symbols per message.
-- Message `n` carries equation `m = n`, or `m = 2n` and `2n + 1` with `WIDE`. Equation `m` is either a source
-  symbol (row `m` of the identity) or a recovery symbol, a combination of all `K` symbols in GF(2^8) (polynomial
-  `0x11B`) with coefficients `KDF("fec", hint, epoch, LE16(m); K)`.
+- The candidate `C'` is 32 bytes, `K = 16` symbols.
+- A piece is one equation, numbered `m`. Message `n` carries equation `n`. The `ACK` for the peer's message `n`
+  carries equation `0x8000 + n`. The two ranges never meet, because a sender's `n` stays below `0x8000`.
+- An equation is either a source symbol (row `m` of the identity) or a recovery symbol, a combination of all `K`
+  symbols in GF(2^8) (polynomial `0x11B`) with coefficients `KDF("fec", epoch, LE16(m); K)`.
 - Order: equations `0` to `FEC_HEAD - 1` are source symbols, the next `FEC_MID` are recovery symbols, then the
-  remaining source symbols, then recovery symbols for every later `m`. A link without loss decodes after `K`
-  messages; a lossy one a few later.
-- The receiver collects equations only from packets whose tag verified, for one round `(hint, epoch)` at a
-  time, at most `FEC_MAX`. Once it holds `K` independent ones it solves them (Gaussian elimination), checks that
-  `hint` is the first byte of the result, sets `PEER_CAND`, and from then on sends `ACKC`.
-- A node draws its candidate again until its first byte differs from the previous candidate's, so two rounds
-  never share a `hint`.
+  remaining source symbols, then recovery symbols for every later `m`, including all from `0x8000`. A number whose
+  piece goes to the MIKE key (section 19) is simply missing from this sequence, like a lost one.
+- The receiver collects equations only from authenticated packets of the current epoch, at most `FEC_MAX`. Once it
+  holds `K` independent ones it solves them (Gaussian elimination). `K` equations are enough in more than 99 % of
+  cases, at any loss rate.
+- A candidate never changes within an epoch. This is why it is on flash before its first piece is sent.
 
 ### 13.5 Ratchet
 
-**In short:** the first side that holds the peer's next key and knows the peer holds its own moves to the next
-epoch; the other follows when the first message of that epoch opens. Both sides contribute fresh keys to every
-step.
+**In short:** a node that holds the peer's next key and knows the peer holds its own moves to the next epoch; the
+other follows when the first message of that epoch opens. Both sides contribute fresh keys to every step.
 
-**When.** A node ratchets first, before its next message, when `PEER_CAND` is set (it decoded the peer's
-candidate) and `PEER_ACKED` is set (an authenticated packet of the current epoch from the peer carried `ACKC`).
-The peer ratchets second, when a packet of the next epoch opens.
+**Holding a candidate.** When a node has decoded the peer's candidate, it computes `RK'` (below) in the background,
+writes the pair state with `C'_peer` to flash, sets `PEER_CAND`, and **only then** starts to send `ACKC`. The order
+matters: after the peer has seen `ACKC` it may move on at any time, and a node that had lost the candidate in a
+reboot could never follow.
+
+**When.** A node ratchets before its next message when `PEER_CAND` is set and `PEER_ACKED` is set (an authenticated
+`DATA` or `ACK` of the current epoch from the peer carried `ACKC`). It also ratchets when a packet of the next
+epoch opens. If both move first at the same moment, they arrive at the same keys.
 
 **How.** Both sides compute the same values (for `X` with candidate `c'_X`, and the peer `Y`):
 
@@ -520,108 +603,144 @@ dh1 = X25519(c'_X, C'_Y)                     candidate x candidate
 dh2 = X25519(c'_X, A_Y)                      own candidate x peer identity
 dh3 = X25519(a_X, C'_Y)                      own identity x peer candidate
 IKM = dh1 ‖ min(dh2, dh3) ‖ max(dh2, dh3)    the pair is sorted as byte strings, so both sides agree
-      [‖ mk]                                 in a post-quantum round: mk = MIKE.dh(m'_X, M'_Y), section 19
+      [‖ mk]                                 only if both sides announced it for this ratchet (section 19)
 RK' = KDF("ratchet", RK, IKM; 32)
 ```
 
-The chain of the side that ratcheted first is `KDF("ck.first", RK'; 32)`, the other's `KDF("ck.second", RK'; 32)`.
 `dh2` and `dh3` tie both identities into every epoch (3XDH), so each ratchet authenticates the pair again; `dh1`
-gives the fresh secret that forward secrecy and healing come from.
+gives the fresh secret that forward secrecy and healing come from. The chains of the new epoch follow from `RK'` and
+the order of the identities, as in 13.2. The cryptosim proposal names them by who moved first; with that, two nodes
+that move first at the same time would both send on the same chain, and neither could read the other again.
 
-**First side**, on its next send:
-1. keeps its current receive chain as `CKr_prev`, and sets `RK = RK'`;
-2. its own candidate becomes its current key pair, and the peer's decoded candidate becomes `C_peer`;
-3. draws a new candidate, wipes the old private keys, `epoch = epoch + 1`, `n_send = 0`, clears the round and
-   both flags;
-4. writes the pair state to flash, then sends under the new epoch.
+**The step**, the same for both sides:
+1. for a packet of the next epoch: open it with the next epoch's keys; on failure change nothing;
+2. keep the current receive chain as `CKr_prev` and its window as the previous one, and set `RK = RK'`;
+3. draw a new candidate and wipe the old one, `epoch = epoch + 1`, `n_send = 0`, a new window, clear `C'_peer`, the
+   collected equations and both flags;
+4. write the pair state to flash, then send, acknowledge or act under the new epoch.
 
-**Second side**, on a packet whose `pid` and `epoch` are those of the next epoch:
-1. if `PEER_CAND` is not set, drops it (it cannot derive the keys yet);
-2. opens it with the next epoch's keys; on failure changes nothing;
-3. on success, commits the same steps as the first side, with the chains the other way round.
-
-**Precomputed.** A node computes `IKM` and `RK'` as soon as it decodes the peer's candidate, in the background,
-and keeps them in RAM until the ratchet. A packet of the next epoch then costs one `KDF` to try, so a forged one
-costs nothing more than any other, even in a post-quantum round where `mk` takes seconds (section 19).
+**Precomputed.** `RK'` waits in RAM until the ratchet (after a reboot it is computed again from flash). A packet of
+the next epoch then costs a few `KDF` calls to try, so a forged one costs hardly more than any other, although `mk`
+takes seconds to compute (section 19).
 
 **Generator.** At each ratchet a node also mixes `KDF("mix", RK', c'_X; 32)` into its random generator: the
 peer's fresh key, through Diffie-Hellman, adds entropy that the peer cannot steer, and own `c'_X` keeps it
-unknown to the peer.
+unknown to the peer. This comes on top of the fresh hardware bytes of section 11, never instead of them.
 
 ### 13.6 Which keys open a packet
 
 | Packet epoch | Keys | Note |
 |---|---|---|
 | current | current receive chain | |
-| previous | `CKr_prev` | late packets of the last epoch |
+| previous | `CKr_prev` | late packets of the last epoch; their pieces and `ACKC` are ignored |
 | next | the precomputed next epoch (13.5) | needs `PEER_CAND`; commits the ratchet on success |
 | any other | none | dropped |
 
 ### 13.7 Reboots and lost state
 
-**In short:** the pair state survives a reboot; what happens to the counters and to a node that lost its state
-entirely is partly still open.
+**In short:** the pair state survives a reboot. A client that a server has forgotten introduces itself again; two
+companions start again when both users agree.
 
-- **Send counter.** A node writes `n_send + N_SAVE` to flash whenever `n_send` reaches the last value written,
-  and after a reboot continues from the written value. A message number therefore never repeats under one key,
-  and `SIV` keeps even a repeat harmless.
-- **Receive window.** The window is written with the pair state. After a reboot of the receiver, a message of
-  the current epoch recorded before the reboot and newer than the written window opens once more. Closing this
-  is an open point (section 27).
-- **Lost state.** A node that restores its identity without its pair states cannot talk to its old contacts:
-  epoch 0 happens once per pair. Starting epoch 0 again on request would let an attacker force a pair back to
-  identity-only keys, so a reset needs a user action on both sides. The exact procedure is an open point.
+- **Send counter.** A node writes `n_send + N_SAVE` to flash before `n_send` passes the last value written
+  (`N_SAVE` at a ratchet), and after a reboot continues from the written value. A message number therefore never
+  repeats under one key, and `SIV` keeps even a repeat harmless.
+- **Receive window.** The window is written to flash **before** the node acts on a message that changes something:
+  `CLI`, `POST`, a login, a request that writes. Such a message never runs twice, whatever was recorded. Otherwise
+  it is written with the next write of the pair state, so after a reboot a recorded `TEXT` may open once more; it
+  has the same message id (section 14), and the app shows it once.
+- **A write that fails or is cut off.** A pair's record is replaced whole or not at all: the old one stays valid
+  until the new one is complete, so it is never deleted first. If a write fails, the node undoes the step in RAM as
+  if the packet had never arrived or been sent: it sends nothing, acknowledges nothing and acts on nothing. The
+  usual retry then covers it. If writes keep failing, sending to that contact fails visibly and never falls back to
+  version 1. In the model, no pair got stuck with 30 % of the writes failing, or with power cuts in 10 % of them; a
+  node that carried on regardless used message keys twice.
+- **A server lost or evicted the pair.** Servers hold a limited number of clients and drop the oldest, so this is
+  normal. The client's next login, after one that got no answer, starts with an introduction (section 17), which
+  creates a new pair.
+- **A companion lost the pair** (a restored identity, a deleted contact). Its user chooses "start again" for the
+  contact, which sends an `INTRO` (section 17). The other companion shows this to its user and answers only if the
+  user agrees. Nothing restarts by itself: a restart gives up the protection of the old epochs, and a stolen
+  identity key is enough to ask for one. A node SHOULD keep the pair state of a deleted contact while it has room.
+- **The old state stays until the new one is proven.** A restart replaces a pair only when the first packet opens
+  under keys that contain a fresh random value of the node that was asked (section 17). A recorded introduction
+  therefore changes nothing.
 
 ## 14. Inner types
 
 **In short:** the first byte inside every `DATA` packet says what it is. Onlookers cannot tell a text from a
-login or a CLI command.
+login or a CLI command. Messages carry an id that all their retries share.
 
 | Inner type | Content | Answered by |
 |---|---|---|
-| `TEXT` | timestamp, flags, text (at most 162 bytes) | `ACK` |
-| `REQ` | request id, request type, data | `RESP` |
-| `RESP` | request id, data | |
-| `PATH` | the path the answered message came by, its `ack8` | |
-| `LOGIN1`, `LOGIN2`, `LOGIN3` | password exchange, section 16 | |
-| `CLI`, `CLI_RE` | command, reply | |
-| `POST` | room post | `ACK` |
+| `TEXT` | id, flags, text (at most 163 bytes) | `ACK` |
+| `REQ` | id, request type, data | `RESP` |
+| `RESP` | the request's id, data | |
+| `PATH` | a path; then either nothing, or an id it acknowledges, or a complete inner type (section 15) | see section 15 |
+| `LOGIN1`, `LOGIN2`, `LOGIN3` | id, password exchange, section 16 | the next step |
+| `CLI` | id, command | `CLI_RE` |
+| `CLI_RE` | the command's id, reply | |
+| `POST` | id, from a server also the author (first 4 bytes of the key), text | `ACK` |
 
-A request id is the request's epoch and `n`. A response carries it inside the encryption, so it can answer only
-that request, of that pair.
+**Message id.** `id` is 4 bytes: the sender's clock in seconds when the message was first sent, raised by one as often
+as needed so that it is never used twice towards the same peer. Every retry of a message is a new packet with a
+new `n` and the **same** id. It also serves as the message's timestamp. The receiver keeps the last `N_ID` ids of a
+pair it is talking to, and when an id comes again it does not act on it again: it acknowledges, or repeats the
+answer if it still has it, and otherwise answers empty. Version 1 recognises a retry the same way, by its timestamp.
+
+An answer carries the id of its question inside the encryption, so it can answer only that question, of that pair.
 
 ## 15. Acknowledgements and routes
 
-**In short:** a direct message is acknowledged by an 8-byte code only the two ends can compute; a flooded one by a
-sealed packet carrying the route and the acknowledgement together.
+**In short:** a direct message is acknowledged by a 10-byte packet only the two ends can compute; a flooded one by a
+sealed packet carrying the route and the acknowledgement or the answer together.
 
-- A message that arrives direct is acknowledged with `ACK` (`ack8`), direct along the stored path. Only the two
-  ends of the pair can compute `ack8`, and it differs for every message.
-- A message that arrives by flood is answered with `DATA`/`PATH`, by flood. It carries the route the message
-  came by (from the envelope's `path`) and the message's `ack8`. The sender learns the route and the
-  acknowledgement in one packet, as MeshCore's path return with an ACK does today, but sealed.
-- A retry is a new message (a new `n`), never the same bytes; a retry by flood is built anew.
+```
+ACK body = fec2 ‖ ack8
+ack8     = KDF("ack", k_n, H, st, fec2; 8)
+```
+
+`k_n` is the key of the acknowledged message, `fec2` a piece as in `DATA` (13.4), and `st` one byte that is not
+sent: the sum of 1 for `ACKC`, 2 for `PQH` and 4 for `MK` as they would stand in a `DATA` packet, or 8 if the
+message was from the previous epoch, in which case `fec2` is zero and ignored. The sender of a message tries the
+nine values against its unacknowledged messages. So an acknowledgement moves the key exchange forward for 2 bytes,
+and conversations in which only one side talks ratchet as well.
+
+- **A message that arrives direct** is acknowledged with `ACK`, direct along the stored path. A request is answered
+  by its `RESP` or `CLI_RE` alone.
+- **A message that arrives by flood** is answered with `DATA`/`PATH`, by flood. It carries the route the message came
+  by (from the envelope's `path`) and, in the same packet, the message's id as acknowledgement or the whole
+  answer (`RESP`, `CLI_RE`, `LOGIN2`) if it fits. One flood, as with MeshCore's path return today, but sealed.
+- **The way back.** A node that receives a `PATH` by flood stores the route and returns the route that `PATH` came by
+  in a `PATH` of its own, sent direct and with nothing else in it. A `PATH` that arrives direct is stored and never
+  answered.
+- **A lost acknowledgement.** If a message that was already acknowledged arrives direct again (the same id), the
+  direct `ACK` was probably lost, so the first repeat is acknowledged by an `ACK` sent by flood; later repeats
+  direct again. On the link of section 2, 9 of the 20 acknowledgements of direct texts arrived this way.
+- **Any attempt counts.** An acknowledgement of any attempt acknowledges the message, however late it comes.
 
 ## 16. Login
 
 **In short:** logging in to a server proves the password without sending it, inside the pair's authenticated
 messages.
 
-Login runs inside the pair's `DATA`: the server is authenticated by its key, the client by its own. A client
-the server does not know yet introduces itself first (section 17). The password is then proven with CPace, a
-password-authenticated key exchange (IRTF CFRG draft `draft-irtf-cfrg-cpace`), carried as inner types `LOGIN1`
-to `LOGIN3`; its exact encoding is an open point (section 27).
+The password is proven with CPace, a password-authenticated key exchange (IRTF CFRG draft
+`draft-irtf-cfrg-cpace`), in the inner types `LOGIN1` to `LOGIN3`; its exact encoding is an open point (section 27).
+All three carry the id of `LOGIN1`. The server answers `LOGIN3` with a `RESP` that says whether the login succeeded
+and with which permissions.
 
+- **First login, or the first after the server forgot the client:** `LOGIN1` travels in an `INTRO` and `LOGIN2` in its
+  answer (section 17); `LOGIN3` is the first `DATA` of the new pair. Later logins run inside the pair's `DATA`.
 - The password never travels, in clear or encrypted, so a login in epoch 0 is as safe as any later one.
 - A node that only pretends to be the server (another key, the same name) learns nothing from a login attempt
   but one online guess.
-- A guest login without a password is the pair alone.
-- Permissions belong to the pair state and end at logout, or when the server drops the pair.
+- A guest login without a password uses the same packets with an empty exchange.
+- Permissions given by a login belong to the pair state and end at logout, or when the server drops the pair. A
+  restarted pair starts without them.
 
 ## 17. Anonymous requests and introductions
 
 **In short:** a read-only question to a server without revealing who asks; the same format lets a client
-introduce itself to a server that has never seen its advert.
+introduce itself to a server that does not know it, or no longer does.
 
 ```
 e = generate(32);  E = X25519(e, 9);  z = X25519(e, A_R)
@@ -631,16 +750,35 @@ ANON_RE = rid4 ‖ r4 ‖ SIV(KDF("anon.re", z, E, rid, r4; 32), H ‖ rid ‖ r
 ```
 
 - `rid` is the first 4 bytes of the request's `T8`; `r4` is fresh random from the server. The asker keeps `z`
-  for `T_ANS` to open the answer.
+  for `T_ANS` to open the answer, over all its attempts.
 - A server answers only requests that read and change nothing. A replayed request costs one reply that nobody
   else can open.
-- **Introduction.** The inner type `INTRO` carries `S_I ‖ data`, where `data` is the body of an epoch 0 `DATA`
-  packet. The server learns the client's key, applies its policy (blocked keys, quota), creates the pair state
-  in RAM and handles `data` as an ordinary `DATA`. It writes the pair state to flash only after a successful
-  login. A client sends `INTRO` only to a server it has no epoch beyond 0 with; an `INTRO` for a pair the
-  server already holds is handled as its `data` alone.
-- A server answers at most `R_ALL` anonymous requests and introductions per minute, of which unknown keys may
-  use at most half: known contacts are never crowded out.
+
+**Introduction.** A node `I` that needs a new pair with `R` sends an `ANON` with the inner type `INTRO`; the answer
+is an `ANON_RE` with `INTRO_RE`:
+
+```
+INTRO    = S_I ‖ data                 data: LOGIN1 to a server, nothing to a companion
+INTRO_RE = salt16 ‖ data              salt16 = generate(16); data: LOGIN2 from a server
+
+RK_0 = KDF("boot.intro", z, X25519(a_I, A_R), salt16, S_I, S_R; 32)
+```
+
+1. `R` learns the client's key, applies its policy (blocked keys, limits; a companion asks its user), computes `RK_0`
+   and keeps it as a *pending* pair in RAM, for at most `T_ANS`. It holds at most `N_PEND` of them, one per key. An
+   existing pair with `S_I` stays as it is.
+2. `I` starts the pair from `RK_0` as epoch 0 (13.2) and sends its first `DATA`: `LOGIN3`, or a guest's first request.
+3. When that packet opens, `R` turns the pending pair into the pair, replacing an older one.
+
+`X25519(a_I, A_R)` proves both identities, `z` is fresh from the client and `salt16` from `R`: a recorded `INTRO`
+yields one answer nobody can use, and recorded messages of the old pair do not open in the new one. An introduction
+takes no packet that the login would not take anyway.
+
+- A server may keep the pairs of guests in RAM only; after a reboot they introduce themselves again. It writes the
+  others to flash after a successful login.
+- **Limits.** Per minute a server answers at most `R_ANON` anonymous requests, `R_INTRO` introductions of keys it does
+  not know, and `R_KNOWN` of each key in its client list. The three are counted separately, so neither a stream of
+  anonymous requests nor of unknown keys shuts out known clients.
 
 ## 18. Channels
 
@@ -663,19 +801,27 @@ body = chan2 ‖ ts4 ‖ r4 ‖ SIV(k, H ‖ chan2 ‖ ts4 ‖ r4, inner)
   only if they are sent in the same second with the same 4 random bytes. `ts` is in clear, so onlookers see the
   sender's clock.
 - A receiver drops a post whose `ts` is more than `T_GRP` from its own clock, or whose `ts4 ‖ r4` is in its list
-  of the last `N_GRP` nonces.
-- `inner` starts with its type: `TEXT` (text, at most 165 bytes) or `TEXT_SIGNED`.
+  of the last `N_GRP` nonces of that channel. When the list is full it also drops posts with a `ts` older than the
+  newest entry it had to remove, so a busy channel does not reopen the door to replays.
+- `inner` starts with its type:
+
+| Inner type | Content |
+|---|---|
+| `TEXT` | text, at most 165 bytes |
+| `TEXT_SIGNED` | text, at most 100 bytes, and a signature (18.2) |
+| `BIN` | data type (2 bytes, as in version 1's `GRP_DATA`), then at most 163 bytes for apps |
 
 ### 18.2 Signed posts
 
 ```
-TEXT_SIGNED = text ‖ hint(S) ‖ Ed25519.sign(a_S, H ‖ chan2 ‖ ts4 ‖ r4 ‖ text)
+TEXT_SIGNED = text ‖ hint(S) ‖ sign_S(H ‖ KDF("chan.sig", channel_key; 32) ‖ ts4 ‖ r4 ‖ text)
 ```
 
 A receiver verifies `TEXT_SIGNED` against the advert keys it holds whose hint matches, and shows the post as
 from that contact, verified; without a match it shows it as unverified. A plain `TEXT` is unverified: anyone
-with the channel key can post it under any name. Signing costs 65 bytes (text at most 100) and makes the post
-provable to third parties; the sender chooses it per post.
+with the channel key can post it under any name. The signature covers the whole channel key, not only `chan2`: a
+member could easily make another channel with the same 2 bytes and repeat the post there. Signing costs 65 bytes and
+makes the post provable to third parties; the sender chooses it per post.
 
 ### 18.3 Channel mode
 
@@ -693,11 +839,12 @@ An app may suggest v2 when it sees v2 posts on a channel in v1 mode; it never sw
 travels with the channel where channels are shared (a share link or QR code carries it), so new members join in
 the same mode.
 
-## 19. Post-quantum rounds
+## 19. The post-quantum axis
 
-**In short:** two nodes that both support it mix a MIKE key exchange into every second ratchet, beside X25519,
-never instead of it. From the first such ratchet on, everything they send stays safe even against someone who
-records it today and owns a quantum computer later.
+**In short:** two nodes that both support it also exchange MIKE keys, slowly, in the same 2 bytes per message. Each
+time one exchange is complete, its secret is mixed into the next ratchet beside X25519, never instead of it. From the
+first time on, everything they send stays safe even against someone who records it today and owns a quantum computer
+later.
 
 MIKE is a post-quantum, non-interactive key exchange built on isogenies (ePrint 2026/2377; reference code
 `tensor-mike/mike_c`, Apache-2.0). Like X25519, each side publishes a public key and both compute the same
@@ -706,17 +853,116 @@ another message. This draft uses its level I parameters (`p308_633`): public key
 ML-KEM, the post-quantum part of draft 0.2, is dropped: its keys and ciphertexts (about 1,100 bytes each) cost
 too much airtime.
 
-**Rounds.** When both adverts set `PQ`, the candidate a node draws on entering epoch `e` carries a MIKE key pair
-`(m', M')` beside `c'` whenever `e + 1` is even. The candidate block is then `C' ‖ M'` (112 bytes, 56 symbols),
-sent two symbols per message with `WIDE`: about 28 messages instead of 16. At the ratchet, `IKM` ends with
-`mk = MIKE.dh(m'_X, M'_Y)`, the MIKE keys are promoted and wiped like the X25519 ones, and the round after is an
-X25519 round again.
+**Two axes.** The ratchet of 13.5 turns often, with cheap X25519 keys. The MIKE key turns on an axis of its own,
+once in a while, and is sent across as many epochs as it takes. This is nextgens' suggestion. Draft 0.3 made every
+second round larger instead; there, a MIKE key held up the normal ratchet, and its pieces cost 2 more bytes in
+packets that are flooded.
 
-**Why alternate, and why never alone.** MIKE is young; the ratchet keeps X25519 in every step, so a break of
-MIKE costs only the post-quantum property, never the classical one. Because `RK` carries forward, one
-post-quantum round protects every later epoch until a quantum attacker could break one and also catch the round
-after; alternating halves the cost while keeping that property. Authentication stays classical (3XDH): the rounds
-protect against an attacker who records now, not one who is already active with a quantum computer.
+**The MIKE keys.** A node that sets `PQ`, and whose peer's advert sets `PQ`, sends MIKE keys one after the other.
+Each belongs to the pair, not to an epoch, and is replaced only when it has been used. Both sides use them up at the
+same ratchets, so they always agree on which one is next:
+
+| MIKE key | What is sent | `mk` | What it adds |
+|---|---|---|---|
+| 1st | a fresh key `M'` | `mdh(m'_X, M'_Y)` | secrecy that survives a later theft |
+| 2nd | the identity key `I` | `mdh(i_X, I_Y)` | proof of who the other side is |
+| 3rd and later | a fresh key `M'` | `KDF("mike.3", d1, min(d2, d3), max(d2, d3); 32)` | both, renewed each time |
+
+with `d1 = mdh(m'_X, M'_Y)`, `d2 = mdh(m'_X, I_Y)` and `d3 = mdh(i_X, M'_Y)`: the 3XDH of 13.5, with MIKE. The fresh
+key comes first because it protects what is recorded today. A key is 80 bytes, 40 symbols of the code of 13.4, all
+of them recovery symbols: equation `m` of an epoch has the coefficients `KDF("fec.m", epoch, LE16(m); 40)`. The
+receiver keeps the equations it collects, at most `FEC_MAX_M`, across epochs.
+
+**One MIKE exchange.** `mdh` hashes the identities and both public keys together with MIKE's result, as the security
+proof of MIKE requires; the reference code's own hash leaves them out:
+
+```
+mdh(x, Y) = KDF("mike", S_lo, S_hi, P_lo, P_hi, MIKE.dh(x, Y); 32)
+```
+
+`P_lo` is the MIKE public key used in this exchange by the node with `S_lo`, `P_hi` the other's. Before the
+computation, a node refuses a key that is not two field elements, that is its own, or that is one of the two values
+2 and -2, which are no valid curves. `MIKE.dh` then tests the key itself (it must be a supersingular curve in its
+normal form) and reports the result: if it reports an error, its output is never used. A refused key is handled like
+a changed identity key (below).
+
+**The MIKE identity.** `i_X = KDF("mike.id", second half of X's Ed25519 private key; 29)`, cut to 228 bits and with
+its lowest three bits set to 011, as MIKE wants every private key; `I_X` follows from it. MeshCore's private key has
+64 bytes: the scalar, which a quantum computer can compute from the public key, and a second half, which it cannot.
+So the MIKE identity needs no storage or backup of its own and comes back with an exported identity. This relies on
+the second half being random, as it is when the key is made from a seed.
+
+A node stores its contact's `I` with the contact when the 2nd `mk` is mixed in, and keeps it when the pair starts
+again. If a contact later sends another `I`, the node does not mix it in, stops sending to that contact and tells
+the user: `I` never changes for one identity. Nobody but its owner can compute the 2nd `mk`, so an impostor who
+sends the genuine `I` is stopped by the next message, which cannot be read.
+
+**Which pieces.** A piece of the MIKE key travels in place of a piece of the candidate and is marked `MK`. With `m`
+the equation number:
+
+| Situation | Pieces for the MIKE key |
+|---|---|
+| epoch 0 | none: the first ratchet comes first |
+| later, for the 1st and 2nd MIKE key | 3 of 4 (`m mod 4` is not 0) |
+| after that | 1 of 4 (`m mod 4` is 3) |
+| the peer already holds our candidate (`ACKC` seen in this epoch) | all |
+| the peer already holds our MIKE key (`PQH` seen since it was drawn) | none |
+
+The table is read from the bottom: the last row that applies counts. A receiver needs only the `MK` mark.
+
+**Agreeing when.** Both sides must put `mk` into the same ratchet, or their keys differ. So:
+
+1. When a node holds the peer's whole MIKE key, it computes `mk` in the background and writes it to flash.
+2. When it then takes the peer's *candidate* into use (13.5, "Holding a candidate"), it decides once whether `mk` is
+   ready for the ratchet that ends this epoch, writes that decision with the candidate, and does not change it before
+   that ratchet.
+3. `PQH` says, in packets without `ACKC`, "I hold your MIKE key"; in packets with `ACKC`, "and it goes into this
+   ratchet".
+4. `IKM` ends with `mk` **if and only if both sides said so** together with their `ACKC`. The side that moves first
+   has seen both. The other may not have seen the mover's `PQH`, so if its own decision was yes, it precomputes
+   `RK'` with and without `mk`, and the first packet of the new epoch shows which one is right.
+5. A ratchet that used `mk` wipes `mk` and `m'` on both sides (`i`, the identity key, stays), and each goes on to
+   its next MIKE key. Any other ratchet leaves the MIKE axis untouched.
+
+If only one side sees the other's `PQ` flag, or MIKE pieces are lost, `mk` just comes later or never, and the X25519
+ratchet goes on.
+
+**What it costs and gives**, from a model that replays the 211 real chat messages of 13.1 with that link's losses:
+
+| | First ratchet, after | First post-quantum ratchet, after | Airtime of all key pieces, over the mesh |
+|---|---|---|---|
+| X25519 only | 7 messages | never | 394 s |
+| MIKE in every second round (draft 0.3, with key pieces in `ACK`) | 7 messages | 24 messages | 627 s |
+| Two axes | 7 messages | 37 messages | 394 s |
+
+So the post-quantum part costs no airtime beyond the 2 bytes that are there anyway; it pays with fewer X25519
+ratchets (9 instead of 15 in that chat) and a start 13 messages later. The identity keys were mixed in after 92
+messages. On a clean link the two steps come after about 75 and 130 messages, in a one-way conversation on the bad
+link after about 75 and 145. After that a new MIKE key goes in roughly every 200 messages.
+
+**What it protects.** `RK` carries forward, so one `mk` protects every later epoch against someone who recorded the
+traffic: they would have to break MIKE as well. This holds after a later theft too, because `m'` and `mk` are wiped.
+The messages before the first `mk` are protected by X25519 only. Against someone who stole the state *and* owns a
+quantum computer, a pair heals only with the second `mk` made from fresh keys after the theft.
+
+**Who is protected against an active attacker with a quantum computer.** Every message key comes from `RK`, so from
+the 1st `mk` on, a broken identity key alone is not enough to forge messages in that pair. From the 2nd on, both
+sides have proven their MIKE identity, and the 3rd and later ones prove it again. A thief who copied a node's flash
+can pose as that node, but not as its contacts towards it, so they cannot sit unnoticed between the two. What is
+left:
+
+- *First contact.* `I` arrives inside the pair, so it is as genuine as the pair was until then. Someone who is
+  between the two nodes with a quantum computer from the first message on stays there. A code shown in person can
+  carry `KDF("mike.fp", I; 16)`, which closes this.
+- *A restarted pair* (13.7) is open again until its 2nd `mk`; then the stored `I` settles it. Until then, a node
+  shows a contact whose `I` it had stored as not verified, and it ignores a missing `PQ` flag for such a contact.
+
+Logins, introductions, adverts and channels stay classical.
+
+**Why never alone, and why X25519.** MIKE is young; X25519 stays in every step, so a break of MIKE costs only the
+post-quantum property, never the classical one. nextgens proposed X448 for the frequent axis. This draft keeps X25519:
+an X448 key is 56 bytes, 28 pieces instead of 16, so ratchets would come much less often on the same airtime, and the
+identities are Curve25519 keys in any case.
 
 **Cost, measured** (one level I shared secret; MIKE's field arithmetic in 32-bit words, written in assembly for
 each chip; key pairs and shared secrets bit-identical to the reference code from a fixed seed):
@@ -726,10 +972,29 @@ each chip; key pairs and shared secrets bit-identical to the reference code from
 | nRF52840, 64 MHz | 0.30 s | 2.3 s | 27 KB |
 | ESP32-S3, 240 MHz | 0.20 s | 1.55 s | 27 KB |
 
-MIKE's code is at most about 56 KB on the nRF52840 and 76 KB on the ESP32-S3, plus 12 KB for SHAKE (sizes
-before unused functions are removed). A node draws the MIKE key pair when it draws the candidate and computes
-`mk` when it decodes the peer's candidate, both in the background (13.5), never while a packet waits. The pair
-state grows by about 190 bytes during a round (`m'`, `M'`, `M'_peer`).
+MIKE's code is at most about 56 KB on the nRF52840 and 76 KB on the ESP32-S3, plus 12 KB for SHAKE (sizes before
+unused functions are removed).
+
+**What is stored.** Per pair, `m'` (29 bytes), `mk` (32) and the contact's `I` (80). Own public keys are not stored:
+they are computed again (0.3 s on the nRF52840) when needed after a reboot. The equations collected for the peer's
+key, up to 240 bytes, go into a pool that all pairs share, with `N_POOL` places. When the pool is full, the pair
+that has been idle longest loses its equations and collects again later: its peer keeps sending pieces until it sees
+`PQH`. It must not be a random pair: in the model, dropping equations at random at one piece in a hundred cost a
+quarter of the post-quantum ratchets, and at one in twenty nearly all of them, although no pair got stuck.
+
+**Where it runs.** Key pairs and `mk` are computed in the background; no packet ever waits for them. From the 3rd
+MIKE key on, `mk` takes three shared secrets, about 7 s on the nRF52840 and 5 s on the ESP32-S3, one after the other
+on the same stack:
+
+- until a node's new MIKE key pair is ready, the places for MIKE pieces carry pieces of the candidate;
+- a computation interrupted by a reboot starts again from what is on flash;
+- a node computes for one pair at a time, and other pairs wait, because each computation needs the whole stack below.
+
+In the model, even an `mk` that took as long as 20 messages only came into a later ratchet.
+
+MeshCore's firmware runs in one main loop, which must not stop for seconds: a build sets `PQ` only if it can run
+MIKE in a task of its own, below the main loop's priority, with 27 KB of stack. Boards without an operating system
+or without that memory do not set `PQ` and lose nothing else.
 
 **Constant time.** The field routines (multiplication, squaring, addition, subtraction, negation) are assembly
 on both chips: no branch and no memory address depends on the values, carries come from the carry flag
@@ -753,9 +1018,9 @@ multiplication itself.
 | Kind | Mechanism | After a reboot of the receiver |
 |---|---|---|
 | `ADVERT` | signed `ts`, strictly increasing per key | stored as today |
-| `DATA` | one key per epoch and `n`, window of `N_WIN` per epoch, keys of older epochs deleted | window restored from flash; see 13.7 |
+| `DATA` | one key per epoch and `n`, window of `N_WIN` per epoch, keys of older epochs deleted | nothing that changes something runs twice; a `TEXT` may open once more, with the same id (13.7) |
 | `ACK` | keyed on the message | nothing pending: ignored |
-| `ANON` | none needed: read-only; an `INTRO` for a known pair is only its `DATA` | as before |
+| `ANON` | none needed: read-only; an `INTRO` creates only a pending pair | as before |
 | `ANON_RE` | bound to the request by `rid`, `z` kept `T_ANS` | dropped |
 | `GROUP` | clock window and nonce list (`ts4 ‖ r4`) | a replay within `T_GRP` is shown once more |
 | `TRACE` | duplicate table per leg | a replayed trace runs once more, at most two sends per relay |
@@ -763,40 +1028,56 @@ multiplication itself.
 
 ## 21. Parameters
 
-Starting values, to be tuned with the reference model and a simulation of the fountain code. "Flood RTT" is the
-round-trip flood timeout MeshCore computes from the LoRa preset today.
+Starting values, to be tuned with the reference model.
 
 | Name | Meaning | Value |
 |---|---|---|
+| flood RTT | wait for the answer to a flood | 500 ms + 48 × the airtime of the packet sent |
 | `N_WIN` | receive window per epoch, in message numbers | 16 |
 | `N_SAVE` | send counter reserved per flash write | 16 |
+| `N_ID` | message ids remembered per active pair | 8 |
+| `N_PAIR` | pairs a node has flash for, set per build | about 75 on an nRF52 companion with 100 KB extra flash, 20 with only 28 KB, otherwise the number of contacts; servers: their client limit |
+| `N_POOL` | pairs that collect a MIKE key at the same time | 16 (8 with 28 KB) |
 | `FEC_HEAD`, `FEC_MID` | source symbols sent first, recovery symbols after them | 10, 4 |
-| `FEC_MAX` | equations kept per round | 64 (128 with `WIDE`) |
-| `R_ALL` | anonymous answers and introductions per minute, in all (unknown keys at most half) | 12 |
-| `T_ANS` | how long an anonymous asker waits | flood RTT |
+| `FEC_MAX`, `FEC_MAX_M` | equations kept for a candidate (4 bytes each), for a MIKE key (5 bytes each) | 24, 48 |
+| `R_ANON`, `R_INTRO`, `R_KNOWN` | anonymous answers; introductions of unknown keys; introductions per known key; each per minute | 6, 6, 3 |
+| `N_PEND` | pending introductions | 4 |
+| `T_ANS` | how long an asker keeps `z`, after its last attempt | flood RTT |
+| `T_TRY` | time between v2 trials with one contact, for direct and flooded attempts separately (section 24) | 24 h |
 | `T_GRP` | channel clock window | ±10 min |
-| `N_GRP` | channel nonces remembered | 64 |
+| `N_GRP` | channel nonces remembered, per channel | 64 |
 | `T_DISC`, `T_DISC_J` | discovery answer interval, random delay | 60 s, 2 s |
+
+**Flood RTT.** MeshCore waits 500 ms + 16 airtimes today. On the link of section 2 that is about 5 seconds, while
+answers to floods took 8 to 15, so an asker would have given up, and deleted the key to the answer, before most of
+them arrived. 48 airtimes give about 15 seconds there.
 
 ## 22. Sizes compared with version 1
 
-Overhead is every byte of a packet except the text itself. Version 1 pads its encryption to 16-byte blocks, so
-its overhead varies with the text length; v2 does not pad.
+Overhead is every byte except the text itself and the parts both versions share (header, path length, path); the
+checksum has its own row. Version 1 pads its encryption to 16-byte blocks, so its overhead varies with the text
+length; v2 does not pad.
 
 | | Version 1 | v2 | Difference |
 |---|---|---|---|
 | Channel post | 8 + padding (0 to 15) | 19 | −4 to +11 |
-| Direct message | 9 + padding (0 to 15) | 22 (24 in a post-quantum round) | −2 to +13 |
-| ACK | 4 | 8 | +4 |
+| Direct message | 9 + padding (0 to 15) | 21 | −3 to +12 |
+| ACK | 4 to 6 | 10 | +4 to +6 |
 | Advert with name and position | 100 + data | 100 + data + 4 (field labels) | +4 |
 | Path, per hop | 1 (default) | 2 | +1 |
 | Scope, one region | 4 | 2 | −2 |
 | Checksum, every packet | none | 2 | +2 |
-| Key exchange | none | none: 2 bytes of every message (4 in a post-quantum round) | |
-| First contact with a server that does not know the client | anonymous login request | `INTRO`: 73 bytes more than a `DATA`, once | |
-| Longest text: message, channel post | 160, 160 | 162, 165 | +2, +5 |
+| Key exchange | none | none: 2 bytes of every message and direct `ACK` | |
+| First login to a server | anonymous login request | 59 bytes more than the same login in `DATA`, and 18 more in the answer | |
+| Longest text: message, channel post | 160, 160 | 163, 165 | +3, +5 |
 
 Channel texts include the sender's name, as today ("Name: text").
+
+**Storage.** 140 bytes of flash per pair, 281 with the post-quantum axis, plus 4 KB for the pool of section 19;
+nothing for contacts without a pair. Version 1 leaves about 28 KB free on an nRF52 companion with 100 KB of extra
+flash and full lists (350 contacts, 100 adverts, 40 channels), which is room for about 75 pairs. An epoch costs
+three to four flash writes (the ratchet, the decoded candidate, and one per 16 messages sent), plus one per command,
+post or login received and one per `mk`.
 
 ## 23. Security notes
 
@@ -808,36 +1089,92 @@ Channel texts include the sender's name, as today ("Name: text").
 - **Hints and pair ids.** `hint(R)` in `ANON` points to about one node in 256, and never to the caller.
   `pid2` links the packets of one sender in one epoch; it changes at every ratchet and is derived from keys an
   onlooker does not hold.
-- **Epoch 0.** Its keys come from the two identity keys alone: someone who later steals either identity key
-  can open the messages sent before the first ratchet. Every later epoch is protected (section 27).
+- **Epoch 0.** Its keys come from the two identity keys alone: someone who later steals either identity key can open
+  the messages sent before the first ratchet, and someone who holds one already can read and forge them. For a pair
+  that started with an introduction this takes the key of the node that was asked. Later epochs are protected as
+  13.1 says.
+- **The next key in clear.** The pieces of a candidate are not encrypted: it is a public key, and the tag protects it
+  against changes.
 - **Tag length.** 8 bytes, as the cryptosim proposal: a forgery succeeds with probability 2^-64 per try, and
   every epoch re-authenticates both identities by 3XDH.
-- **Clock.** Only channel freshness depends on the clock.
-- **Post-quantum.** Covered by section 19 for pairs that both support it, from their first post-quantum round
-  on; channels, adverts and epoch 0 are classical.
+- **Clock.** Channel posts need a clock within `T_GRP`. Adverts need one that does not go back: a node that once
+  advertised with a clock in the future is ignored until its real clock passes that time, as today. Conversations do
+  not depend on it.
+- **Post-quantum.** Covered by section 19 for pairs that both support it: secrecy from the 1st `mk` on, proof of
+  identity from the 2nd. Channels, adverts, logins, introductions and the messages before the 1st `mk` are
+  classical.
 
 ## 24. Coexistence with version 1
 
-**In short:** v2 is used with a contact once that contact has proven it speaks v2; everyone else gets version 1
-as today. There is no fallback.
+**In short:** a contact switches to v2 once v2 has been seen to work both ways, without extra packets for the test.
+After the first ratchet it is *pinned*: v2 only, in both directions, and only the user can undo that.
 
-A node that speaks v2 keeps its version 1 stack as it is, and sends both its v1 advert (unchanged) and its v2
-advert. A contact counts as v2 once a v2 packet authenticated as from it has arrived: its v2 advert, or a `DATA`
-that opened under its key. That also proves a v2 route exists. From then on the node sends that contact only v2
-and never falls back to version 1; a message that cannot be delivered over v2 fails. Contacts that never sent v2
-get version 1 as today. Channels follow their mode instead (18.3).
+A node that speaks v2 keeps its version 1 stack as it is. Each contact is in one of four states:
+
+| State | Entered when | We send | We accept from it |
+|---|---|---|---|
+| **v1** | default | version 1 | both |
+| **trial** | an accepted v2 advert, or a `DATA` that opened under its key | version 1, and now and then one attempt as v2 (below); answers to v2 packets always as v2 | both |
+| **v2** | proof that the contact received a v2 packet of ours, or its `V2O` in a `DATA` or a v2 advert | v2 only | both |
+| **pinned** | a `DATA` that opened, or an `ACK` that matched, under keys of epoch 1 or later | v2 only | v2 only |
+
+**Trial.** A trial sends nothing that would not be sent anyway. At most once per `T_TRY`, one direct attempt of a
+message goes out as v2 instead of version 1, and separately one flooded attempt; the other attempts stay version 1.
+A direct trial needs a stored route with hashes of at least 2 bytes. Only a `TEXT`, or a login (as an introduction,
+section 17), is used for a trial, never a `CLI` command, because its version 1 retry would run it again. The two
+forms of a text carry the same timestamp, and the receiver treats them as one message: it delivers the first and
+only acknowledges the second. The sender waits for the answer as long as version 1 does, and a later answer still
+counts. A contact enters trial only while a place for its pair is free (`N_PAIR`, 13.2).
+
+**Proof** is any packet that authenticates and that the contact could only send after it had received one of ours:
+an `ACK`, an answer (`RESP`, `INTRO_RE`, `LOGIN2`), a `PATH` that acknowledges or that came direct in return for
+ours (section 15), `ACKC`, or a packet of the next epoch. So the side that answered a trial gets its proof as well.
+A v2 advert is no proof: anyone can record it and send it again somewhere no relay speaks v2, and the contact would
+become unreachable.
+
+**Pinned.** Reaching epoch 1 needs v2 packets in both directions, and a contact that uses keys of epoch 1 has its
+own proof and sends v2 only. So nothing is lost by refusing version 1 from then on, and a forged version 1 message,
+whose check is only 2 bytes long, no longer gets through:
+
+- Version 1 messages, requests, logins and commands under a pinned contact's key are dropped. The node may tell its
+  user that this happened, at most once a day per contact. The notice proves nothing, since anyone can cause it.
+- A version 1 advert of a pinned contact may update its name and position, because it is signed with the same key.
+  It never changes the state or the route.
+- The pin is stored with the contact, not with the pair, and stays when the pair is lost or starts again (13.7). A
+  server that drops a client forgets its pin and its MIKE identity too; the client's permissions are gone with it,
+  and it has to log in again.
+- Only the user removes a pin, for example after the contact went back to older firmware. An app must not suggest it
+  because a message failed: whoever blocks v2 packets would only have to wait for a tap.
+- A user can pin a contact by hand before the first message, for example when adding it from a code shown in person.
+  Without that, someone who blocks every v2 packet before the first ratchet keeps the contact on version 1, where it
+  is today.
+- A node sets `V2O` in every `DATA` to a pinned contact, so a contact pinned by hand, which has no proof yet, stops
+  sending version 1 as soon as one such packet opens. This is safe to believe without proof: version 1 would be
+  refused anyway.
+
+From the states v2 and pinned a node never goes back to version 1 by itself; a message that cannot be delivered fails.
+
+**Adverts.** A version 1 advert is only for nodes that do not speak v2, and for relays that do not forward it:
+without it they would no longer see this node. No rule between two v2 nodes depends on it. To keep the airtime as it
+is, a node sends every fourth of its automatic flood adverts as v2 instead of version 1.
+
+**A node can be set to v2 only.** It then sets `V2O` in its adverts and in every `DATA`, sends no version 1 packets,
+no version 1 adverts included, and ignores those of others, except that it relays them if it is a relay. This is off
+by default while meshes are mixed; it suits private groups now, and can become the default once most nodes speak v2.
+
+Channels follow their mode instead (18.3).
 
 ## 25. Rollout
 
 1. **Relays first.** MeshCore relays learn to forward v2 packets (Part B: envelope checks, route, hop limit,
-   scope, duplicate table, trace and discovery rules) without reading the rest. Adverts and everything else stay
-   as they are. This is a small change and harmless to everything else.
-
-   The same change carries one fix to version 1: a relay does not forward a v1 `TRACE` whose route lists its own
-   hash more than twice (`TRACE_MAX_VISITS`, `helpers/RoutingPolicy.h`). A round trip passes each relay twice
-   and still works; a route that bounces between the same relays is not forwarded.
+   scope, duplicate table, advert signature, trace and discovery rules) without reading the rest. Version 1 stays as
+   it is. This is a small change and harmless to everything else. Relays that do not have it drop v2 packets, so v2
+   reaches as far as updated relays do.
 2. **Endpoints next.** Nodes speak v2 to each other; contacts switch as section 24 says, as routes that carry v2
    appear.
+
+Improvements to version 1 itself, such as a limit on traces that visit the same relay again and again, are separate
+proposals and not part of v2.
 
 ## 26. Companion protocol
 
@@ -845,36 +1182,55 @@ get version 1 as today. Channels follow their mode instead (18.3).
 
 The firmware maps v2 onto today's frames:
 
-- a contact record gets a "v2" flag (section 24), and a channel record its mode (18.3);
-- the expected-ACK code shown to the app is `ack8[0:4]`;
-- login, CLI, requests and channel posts use the existing commands; the firmware runs the ratchet, the login
-  exchange and the post-quantum rounds itself.
+- a contact record gets its state (section 24), and a channel record its mode (18.3);
+- the expected-ACK code shown to the app is `KDF("ack.app", k_n; 4)`, one per attempt; when an acknowledgement
+  arrives, the firmware reports the code of the last attempt of that message;
+- the timestamp the app gives a message is its id (section 14); the app already keeps it the same in its retries;
+- the timeouts reported to the app follow the flood RTT of section 21;
+- login, CLI, requests, channel posts and channel data use the existing commands; the firmware runs the ratchet, the
+  login exchange, the introductions and the post-quantum exchange itself.
 
-New optional frames expose what is new: setting a channel's mode first, later the pair's epoch, post-quantum
-status and verified channel senders. An app that does not know them ignores them.
+New optional frames expose what is new: setting a channel's mode first, pinning and unpinning a contact and the
+v2-only setting (section 24), "start again" for a contact and the question on the other side (13.7), later the
+pair's epoch, its post-quantum status, a contact that is not verified or sent another MIKE identity (section 19),
+and verified channel senders. An app that does not know them ignores them.
+
+Version 1's raw packets (`RAW_CUSTOM`) have no v2 form; apps that use them keep using version 1.
 
 ## 27. Open points
 
-- **Epoch 0.** Messages before the first ratchet (about 16 each way) rely on the identity keys only. One option:
-  the first message to a new contact carries the whole candidate (32 bytes more, once), so the pair ratchets
-  after one round trip.
-- **Replays after a receiver reboot** within the current epoch (13.7).
-- **Per-pair cost.** About 250 bytes of flash and RAM per contact (about 440 in a post-quantum round), and one
-  flash write per ratchet per contact: wear and RAM on a companion with hundreds of contacts.
-- **Lost pair state.** How two users reset a pair without opening a downgrade (13.7).
-- **Counter wrap.** A one-way link never ratchets (no `ACKC` comes back); what a sender does when `n` reaches
-  65,535.
-- **Pair ids.** `pid2` is this draft's addition; whether relays or receivers need a packet identifier as well
-  (the cryptosim discussion suggests one), given that the duplicate hash already covers the whole body.
-- **Fountain code.** GF(2^8) or GF(2), and the order of source and recovery symbols, to be settled by
-  simulation.
-- **MIKE.** Level I or level III (`p474_593`: public key 122 bytes, about three times the time per shared
-  secret); a post-quantum round every second epoch, or less often; a dedicated squaring routine (about 0.1 s
-  less on the nRF52840); review of the assembly by someone other than its author.
+- **Epoch 0.** Messages before the first ratchet (13.1) rely on the identity keys only. Accepted in this draft,
+  because every faster start costs flooded bytes.
+- **Share of MIKE pieces.** 3 of 4 before the first `mk` and 1 of 4 after it (section 19) were the best of the splits
+  tried in the model; other traffic may favour others.
+- **Transcript.** Whether `RK'` should also cover both candidate blocks (no airtime, one more `KDF` input), and what
+  else belongs in it.
+- **Flash wear**, and the file layout of the pair states.
+- **Trials and adverts.** In a replay of the 211 chat messages with every relay on v2, both sides had switched after
+  8 messages, as fast as with extra floods for the test. A mesh where only some relays speak v2 will be slower and
+  was not modelled. Whether every fourth advert is the right share is a guess.
 - **Signalling v2 to version 1 contacts.** This draft uses the v2 advert. The cryptosim proposal signals inside
   version 1 messages instead; current receivers accept only one non-zero byte after a text's terminator (the
   extended attempt byte, values 4 to 254), so such a signal would have to use that byte.
-- The exact CPace encoding for login (section 16).
-- Advert field types beyond `NAME` and `POS`, and how today's advert extras map to them.
+- **Pair ids.** Whether relays or receivers need a packet identifier as well (the cryptosim discussion suggests one),
+  given that the duplicate hash already covers the whole body.
+- **Counter limit.** A sender whose `n` reaches `0x8000` in one epoch must stop and start the pair again. This takes
+  32,768 messages without a single completed round, so it should not happen while anything comes back.
+- **Fountain code.** GF(2^8) or GF(2), and the order of source and recovery symbols.
+- **MIKE for authentication** (section 19) follows the shape of the X25519 one. The authors prove MIKE secure for
+  long-term keys used with many partners, some of them hostile (their theorem 5.1), under a new assumption. To be
+  reviewed: the order fresh key, then identity key; deriving `i` from the Ed25519 private key; and the 3XDH built
+  from it, which the paper does not cover. A restarted pair could prove itself sooner if introductions said that
+  both sides still hold the other's `I`.
+- **MIKE parameters.** This draft uses the authors' fast set for level I. Its margin rests on the best attacks
+  known, one of them from 2026, and on attackers with limited memory; the authors' link to the underlying hard
+  problem needs a further assumption for it. Their rigorous set (`p374_117`) avoids both: 96-byte keys, 48 pieces
+  instead of 40, and 1.3 to 2.2 times the computing time in their tables. Level III (`p474_593`) has 122-byte keys
+  and about three times the time. Also open: a dedicated squaring routine (about 0.1 s less on the nRF52840), and
+  review of the assembly by someone other than its author.
+- **Channel posts without a clock.** A receiver whose clock is not set yet cannot apply `T_GRP`.
+- The exact CPace encoding for login (section 16), and the content of `LOGIN1` for room servers (the time to
+  synchronise from).
+- Advert field types beyond those of section 12, and how today's advert extras map to them.
 - The parameter values, from the reference model and a bench run.
 - The exact frames of section 26.
