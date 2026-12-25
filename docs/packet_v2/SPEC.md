@@ -1,11 +1,16 @@
 # MeshCore packet v2
 
-> **Status:** draft 0.7, 2026-12-24. The relay rules (Part B and the advert check of section 12) were tried over the
+> **Status:** draft 0.8, 2026-12-25. The relay rules (Part B and the advert check of section 12) were tried over the
 > air on three nodes. The rest is design only: the pair rules of section 13 were checked with a model (loss, reboots,
 > lost state, replays), not on hardware.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
-> **What changed since draft 0.6**, all found by implementing the relay rules:
+> **What changed since draft 0.7**, found by implementing adverts:
+> - *`LINK` alternates separately for flooded and zero-hop adverts* (12). A server's timers are locked together: with a
+>   flood every 48 hours and a zero-hop advert every 2 in between, one common count gave every flood the same turn, so
+>   distant nodes would have seen only links and no name for 30 days, or never a link.
+>
+> **What changed from draft 0.6 to 0.7**, all found by implementing the relay rules:
 > - *The advert signature is made with the recovery bit cleared* (12). Draft 0.6 signed the bit as sent, but its value
 >   is known only after signing: for about one timestamp in four no valid advert existed.
 > - *Said exactly now:* the byte order of `chk` and the hash size of an empty path (6.2), the 184-byte limit of a body
@@ -489,8 +494,10 @@ unless the old key says so. In `LINK`, `sig_V` is the Ed25519 signature that the
 its v2 key. A receiver looks for version 1 contacts whose key starts with `V[0:4]`, verifies the signature, and from
 then on treats the v2 identity as that contact (section 24). An advert with `LINK` has no name, no position and no
 `MIKEH` (data 71 bytes); the MIKE identity is not used until an advert with `MIKEH` has arrived. For `T_LINK` after a
-node made its v2 identity, every second advert it sends carries `LINK`, starting with the first and not counting
-answers to `CONTROL`; the ones between bring the name, the position and `MIKEH`. A node that saw no `LINK` shows the
+node made its v2 identity, every second advert it sends carries `LINK`, starting with the first; the ones between bring
+the name, the position and `MIKEH`. Flooded and zero-hop adverts are counted separately, because a server's timers run
+in a fixed ratio and one kind could otherwise always get the same turn. Answers to `CONTROL` are not counted and carry
+no `LINK`. A node that saw no `LINK` shows the
 v2 identity as a new contact. A link is only as strong as the version 1 key: whoever holds that key can link it to a
 v2 key of their own, so an app shows a linked contact as linked, not as verified in person.
 
