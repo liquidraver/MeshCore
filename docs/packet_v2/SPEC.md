@@ -1,10 +1,17 @@
 # MeshCore packet v2
 
-> **Status:** draft 0.6, 2026-12-23. Design only: no code and no test vectors yet. The pair rules of section 13 were
-> checked with a model (loss, reboots, lost state, replays), not on hardware.
+> **Status:** draft 0.7, 2026-12-24. The relay rules (Part B and the advert check of section 12) were tried over the
+> air on three nodes. The rest is design only: the pair rules of section 13 were checked with a model (loss, reboots,
+> lost state, replays), not on hardware.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
-> **What changed since draft 0.5:**
+> **What changed since draft 0.6**, all found by implementing the relay rules:
+> - *The advert signature is made with the recovery bit cleared* (12). Draft 0.6 signed the bit as sent, but its value
+>   is known only after signing: for about one timestamp in four no valid advert existed.
+> - *Said exactly now:* the byte order of `chk` and the hash size of an empty path (6.2), the 184-byte limit of a body
+>   (6.3, 7), and that a relay's path hash comes from its version 1 key (6.2).
+>
+> **What changed from draft 0.5 to 0.6:**
 > - *P-384 identities, recovered from the signature*, as nextgens asked. The advert no longer carries the public key:
 >   a receiver recovers it from a deterministic ECDSA signature and checks it against 4 bytes of the node's id. The
 >   advert is 4 bytes longer than before (12). Version 1 contacts carry over through a link that the old key signs
@@ -237,13 +244,15 @@ Kinds are listed in section 6.4.
 - **`scope`**: the region code(s), section 8. Relays never change it.
 - **`plen`**: bits 5..0 are the hop count, bits 7..6 the hash size minus one. A flood, and any path
   with hops, uses hashes of **2 to 4 bytes**; a 1-byte hash size is dropped (except in `TRACE`, section 9). A direct
-  packet without hops has `plen` = 0. The path is at most 64 bytes, so at
-  most 32 hops with 2-byte hashes.
-- **`path`**: the only field a relay changes.
+  packet without hops is sent with `plen` = 0, also by the relay that removes the last hash; a receiver ignores the
+  hash size of a direct packet without hops. The path is at most 64 bytes, so at most 32 hops with 2-byte hashes.
+- **`path`**: the only field a relay changes, together with its length in `plen`. A relay's hash is the first 2 to 4
+  bytes of its version 1 public key, as today, whether or not it has a v2 identity: routes learned in version 1 are
+  used for v2 packets too (section 24).
 - **`body`**: the kind's content (6.4).
 - **`chk`**: CRC-16/ARC (polynomial `0x8005`, deliberately not the radio's `0x1021`) over
-  `hdr ‖ scope ‖ plen ‖ path ‖ body`. It catches every error of up to three flipped bits at this length, so a
-  copy the radio damaged without noticing is dropped instead of being relayed as a new packet.
+  `hdr ‖ scope ‖ plen ‖ path ‖ body`, sent little-endian. It catches every error of up to three flipped bits
+  at this length, so a copy the radio damaged without noticing is dropped instead of being relayed as a new packet.
 
 `hdr ‖ scope` is called **`H`** in the rest of the document. Every tag covers `H` and the whole body, so kind,
 route and scope cannot be changed without the packet failing at its receiver. The one exception is the advert,
@@ -251,8 +260,8 @@ whose signature leaves out route and scope so that it can be passed on (section 
 
 ### 6.3 Sizes
 
-- `scope ‖ body` is at most 186 bytes. That is 184 bytes of body with one region or none, 2 bytes fewer for
-  each further region and 1 for the count. Text limits in this document assume one region or none.
+- `body` is at most 184 bytes, and `scope ‖ body` at most 186. That is 184 bytes of body with one region or none, 2
+  bytes fewer for each further region and 1 for the count. Text limits in this document assume one region or none.
 - The largest packet is 1 + 186 + 1 + 64 + 2 = 254 bytes (header, scope and body, `plen`, path, `chk`), inside
   LoRa's 255.
 
@@ -283,8 +292,8 @@ A relay handles each received v2 packet in this order:
 
 1. **Drop** it if any of these holds: kind 12 to 15; bad `chk`; a 1-byte path hash size on a flood or on a path with
    hops (`TRACE` excepted); a path longer than 64 bytes; a route-3 count outside 2 to 4; a region code `0x0000` or
-   `0xFFFF`; `scope ‖ body` longer than 186 bytes. The `chk` check comes before the duplicate check, so a damaged
-   copy is neither delivered nor relayed as new.
+   `0xFFFF`; `body` longer than 184 bytes or `scope ‖ body` longer than 186. The `chk` check comes
+   before the duplicate check, so a damaged copy is neither delivered nor relayed as new.
 2. **Duplicates:** look the packet up in the existing duplicate table by
    ```
    dup = KDF("dup", H with the route bits cleared, body; 8)
@@ -430,12 +439,13 @@ signature and checks it against 4 bytes of the node's id. Fields are labelled so
 
 ```
 body = id4 ‖ ts4 ‖ sig96 ‖ data              id4 = id_S[0:4]
-sig  = sign_S(hdr with the route bits cleared ‖ id4 ‖ ts4 ‖ data)
+sig  = sign_S(hdr with the route bits cleared ‖ id4 ‖ ts4 ‖ data with R cleared)
 ```
 
 The signature covers the kind and the whole body: a byte appended, removed or changed makes the check below fail. It
 leaves out the route and the scope, so a stored advert can be passed on, as MeshCore does today when a user shares a
-contact with a neighbour or exports it as a link. A node signs each advert it sends anew, with the current `ts`.
+contact with a neighbour or exports it as a link. The flag `R` (below) comes out of the signing, so it is signed as 0
+and set afterwards; a receiver clears it before the check. A node signs each advert it sends anew, with the current `ts`.
 
 **Checking an advert.** The receiver recovers the signer's public key from `r`, `s`, the flag `R` and the signed
 bytes (SEC 1, 4.1.6), and accepts the advert only if:
@@ -446,7 +456,8 @@ bytes (SEC 1, 4.1.6), and accepts the advert only if:
 
 Every signature recovers *some* key, so a changed advert does not fail by itself: it yields another key. `id4` makes
 it fail, at every relay, except once in 2^32. Low `s` gives each advert one encoding: `(r, n − s)` with the other `R`
-is valid too, and would flood again as a new packet. `R` saves trying both candidate points. The rare `r` whose point
+is valid too, and would flood again as a new packet. `R` saves trying both candidate points; it needs no signature,
+because a changed `R` yields another key as well. The rare `r` whose point
 has an x-coordinate of `n` or more (about 2^-194) cannot be recovered and makes the advert invalid. A receiver that
 already holds the contact compares the whole key. A recovery costs about one signature check: 153 ms on an nRF52840
 and 82 ms on an ESP32-S3, measured, against 18 ms (with the nRF52840's CryptoCell) and 86 ms for today's Ed25519.
@@ -459,7 +470,7 @@ and 82 ms on an ESP32-S3, measured, against 18 ms (with the nRF52840's CryptoCel
 | 2 | `FWD`: forwards v2 packets (for display; no rule depends on it) |
 | 3 | `PQ`: takes part in the post-quantum exchange; an advert without `LINK` then carries `MIKEH` (section 19) |
 | 4 | `V2O`: accepts only v2 (section 24) |
-| 5 | `R`: parity of the y-coordinate of the signature's nonce point, for recovery |
+| 5 | `R`: parity of the y-coordinate of the signature's nonce point, for recovery; 0 in the signed bytes |
 | 7..6 | reserved, 0 |
 
 | Field type | Value |
