@@ -1,11 +1,20 @@
 # MeshCore packet v2
 
-> **Status:** draft 0.10, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), and texts between
-> two companions with their ratchet, routes and acknowledgements (13 to 15, 24). Design only: the post-quantum axis,
-> logins, introductions, channels.
+> **Status:** draft 0.11, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), texts between
+> two companions with their ratchet, routes and acknowledgements (13 to 15, 24), and introductions between companions (17).
+> Design only: the post-quantum axis, anonymous requests and logins to servers, channels.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
-> **What changed since draft 0.9**, from the first users' point of view:
+> **What changed since draft 0.10**, found by implementing introductions between companions (17):
+> - *An introduction to a companion carries the link to the version 1 key*, so it can come from a v2 key the other side does
+>   not know, and one advert is enough for a pair.
+> - *Each attempt has its own one-time key.* Draft 0.10 kept one over all attempts, but then the packets are identical and
+>   relays drop the second as a duplicate.
+> - *When both sides ask at once*, the request of the lower id counts. Otherwise each would take the pair of the other.
+> - *A first packet, `NEW`*, starts a pair between companions, which have nothing else to send at that moment.
+> - *Starting again needs no user with the setting `on`*, and both users with `enforce`.
+>
+> **What changed from draft 0.9 to 0.10**, from the first users' point of view:
 > - *One setting with three values: `off`, `on`, `enforce`* (24). With `on`, a node uses v2 with contacts that speak it and
 >   falls back to version 1 when v2 does not get through; it advertises in both. Refusing version 1 from a contact that
 >   speaks v2, which drafts up to 0.9 did by themselves after the first ratchet, is now what `enforce` does.
@@ -774,10 +783,14 @@ companions start again when both users agree.
 - **A server lost or evicted the pair.** Servers hold a limited number of clients and drop the oldest, so this is
   normal. The client's next login, after one that got no answer, starts with an introduction (section 17), which
   creates a new pair.
-- **A companion lost the pair** (a restored identity, a deleted contact). Its user chooses "start again" for the
-  contact, which sends an `INTRO` (section 17). The other companion shows this to its user and answers only if the
-  user agrees. Nothing restarts by itself: a restart gives up the protection of the old epochs, and a stolen
-  identity key is enough to ask for one. A node SHOULD keep the pair state of a deleted contact while it has room.
+- **A companion lost the pair** (a restored identity, a deleted contact). Either side starts again with an `INTRO`
+  (section 17). With the setting `on` (24) this happens by itself: when the attempts of a text in v2 stay unanswered and
+  the same text is then acknowledged in version 1, the contact is there but its pair is not, so the sender introduces
+  itself, at most once per `T_TRY` without an answer. The other side answers without asking. This adds no weakness: with
+  `on`, whoever can suppress v2 packets gets version 1 anyway. With `enforce` nothing restarts by itself, because a restart gives
+  up the protection of the old epochs, and a stolen identity key is enough to ask for one: the user of one side chooses
+  "start again", the user of the other has to agree. A node SHOULD keep the pair state of a deleted contact while it has
+  room.
 - **The old state stays until the new one is proven.** A restart replaces a pair only when the first packet opens
   under keys that contain a fresh random value of the node that was asked (section 17). A recorded introduction
   therefore changes nothing.
@@ -797,6 +810,8 @@ login or a CLI command. Messages carry an id that all their retries share.
 | 8 | `CLI` | id, command | `CLI_RE` |
 | 9 | `CLI_RE` | the command's id, reply | |
 | 10 | `POST` | id, from a server also the author (first 4 bytes of its id), text | `ACK` |
+| 11, 12 | `INTRO`, `INTRO_RE` | only in `ANON` and `ANON_RE`, section 17 | |
+| 13 | `NEW` | id; the first packet of a pair between companions (section 17) | `ACK` |
 
 A receiver drops an inner type it does not know, after the pieces and flags of the packet have been taken in (13.3).
 
@@ -878,9 +893,9 @@ ANON    = hint(R) ‖ E ‖ SIV(KDF("anon", z, E, id_R; 32), H ‖ hint(R) ‖ E
 ANON_RE = rid4 ‖ r4 ‖ SIV(KDF("anon.re", z, E, rid, r4; 32), H ‖ rid ‖ r4, inner)
 ```
 
-- `rid` is the first 4 bytes of the request's `T8`; `r4` is fresh random from the server. The asker keeps `z`
-  for `T_ANS` to open the answer, over all its attempts; for an `INTRO` to a companion it keeps `z` for `T_ASK`,
-  because a user has to agree first.
+- `rid` is the first 4 bytes of the request's `T8`; `r4` is fresh random from the server. Every attempt is a new `ANON` with a
+  new `e`: relays would drop a second identical packet as a duplicate. The asker keeps `z` of its last attempt for `T_ANS` to
+  open the answer; for an `INTRO` to a companion it keeps `z` for `T_ASK`, because a user may have to agree first.
 - A server answers only requests that read and change nothing. A replayed request costs one reply that nobody
   else can open.
 
@@ -888,17 +903,26 @@ ANON_RE = rid4 ‖ r4 ‖ SIV(KDF("anon.re", z, E, rid, r4; 32), H ‖ rid ‖ r
 is an `ANON_RE` with `INTRO_RE`:
 
 ```
-INTRO    = Q_I ‖ data                 data: LOGIN1 to a server, nothing to a companion
+INTRO    = Q_I ‖ data                 data: LOGIN1 to a server; to a companion the value of LINK (section 12)
 INTRO_RE = salt16 ‖ data              salt16 = generate(16); data: LOGIN2 from a server
 
 RK_0 = KDF("boot.intro", z, ECDH(d_I, Q_R), salt16, id_I, id_R; 32)
 ```
 
-1. `R` learns the client's key, applies its policy (blocked keys, limits; a companion asks its user), computes `RK_0`
-   and keeps it as a *pending* pair in RAM, for at most `T_ANS` (a companion: `T_ASK`). It holds at most `N_PEND` of
-   them, one per key. An existing pair with `I` stays as it is.
-2. `I` starts the pair from `RK_0` as epoch 0 (13.2) and sends its first `DATA`: `LOGIN3`, or a guest's first request.
+1. `R` learns the client's key, applies its policy (blocked keys, limits; a companion takes requests only from a contact whose
+   version 1 key signed the `LINK`, and with `enforce` asks its user if it has a pair with it), computes `RK_0` and keeps it
+   as a *pending* pair in RAM, for at most `T_ANS` (a companion: `T_ASK`). It holds at most `N_PEND` of them, one per key. An
+   existing pair with `I` stays as it is. The same `INTRO` again (the same `E`) gets the same `salt16`, so that a copy does not
+   put another pair in place of the one `I` is about to use.
+2. `I` starts the pair from `RK_0` as epoch 0 (13.2) and sends its first `DATA`: `LOGIN3`, a guest's first request, or
+   between companions a `NEW`. Without the `NEW`, `R` would go on under the old keys until `I`'s user writes something; so `I` repeats it, at most
+   twice, until it is acknowledged or a packet of `R` opens under the new pair.
 3. When that packet opens, `R` turns the pending pair into the pair, replacing an older one.
+
+**Both at once.** If two companions introduce themselves to each other at the same moment, each would end with the pair the
+other one asked for. So a node that waits for an answer and receives an `INTRO` from the same contact compares the ids: the
+lower one ignores the other's `INTRO`, the higher one drops its own request and answers. A node that holds a pending pair of a
+contact does not introduce itself to it.
 
 `ECDH(d_I, Q_R)` proves both identities, `z` is fresh from the client and `salt16` from `R`: a recorded `INTRO`
 yields one answer nobody can use, and recorded messages of the old pair do not open in the new one. An introduction
@@ -906,7 +930,8 @@ takes no packet that the login would not take anyway.
 
 - A server may keep the pairs of guests in RAM only; after a reboot they introduce themselves again. It writes the
   others to flash after a successful login.
-- **Limits.** Per minute a server answers at most `R_ANON` anonymous requests, `R_INTRO` introductions of keys it does
+- **Limits.** Reading an `ANON` costs a P-384 operation, and anyone can send one, so a companion reads at most `R_INTRO` per
+  minute. Per minute a server answers at most `R_ANON` anonymous requests, `R_INTRO` introductions of keys it does
   not know, and `R_KNOWN` of each key in its client list. The three are counted separately, so neither a stream of
   anonymous requests nor of unknown keys shuts out known clients.
 
