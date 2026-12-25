@@ -2,17 +2,21 @@
 
 > **Status:** draft 0.13, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), texts between
 > two companions with their ratchet, routes and acknowledgements (13 to 15, 24), introductions between companions (17),
-> the MIKE ratchet beside the P-384 one, up to its second step (19), and logins, requests and commands at a repeater (16, 17). Design
-> only: anonymous requests, room servers, channels.
+> the MIKE ratchet beside the P-384 one, up to its second step (19), logins, requests and commands at a repeater, and posts at a
+> room server (14 to 17). Design only: anonymous requests, sensors, channels.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
-> **What changed since draft 0.12**, found by implementing logins at a repeater:
+> **What changed since draft 0.12**, found by implementing logins at repeaters and room servers:
 > - *The CPace encoding is there* (16): the map to the curve, what goes into the keys, and x-coordinates alone.
 > - *One share for each password of the server.* An app has one field for the password and does not know whether it is the
 >   admin's or the guests'; CPace needs to know which one is meant.
 > - *The client proves first.* If the server did, every `LOGIN2` would tell a guesser whether the guess was right, without a
 >   `LOGIN3` the server could count.
 > - *`INTRO_RE` of a server brings the route*, and `LOGIN3` can travel in a `PATH`: a first login takes two floods, not four.
+> - *The client proves its version 1 key as well* (16). Otherwise a person had two entries at a server, had to be given rights twice,
+>   and the posts of a v2 member came from an author nobody's app knows.
+> - *Nothing is sent twice by itself.* The first packet of a pair, a `LOGIN3` and every message go out once; the user or the app decides
+>   whether to try again.
 > - *Every login starts a new pair*, and a node may keep such pairs in RAM only (13.7, 17).
 >
 > **What changed from draft 0.11 to 0.12**, found by implementing the MIKE ratchet (19):
@@ -827,10 +831,10 @@ login or a CLI command. Messages carry an id that all their retries share.
 | 3 | `RESP` | the request's id, data | |
 | 4 | `PATH` | `plen` and path as in the envelope (6.2); then nothing, or the 4-byte id it acknowledges, or a complete inner type, which is longer (section 15) | see section 15 |
 | 5, 6 | `LOGIN1`, `LOGIN2` | only in `INTRO` and `INTRO_RE`, section 16 | |
-| 7 | `LOGIN3` | id, since (`LE32`), tags, section 16 | `RESP` |
+| 7 | `LOGIN3` | id, since (`LE32`), tags, version 1 key and proof, section 16 | `RESP` |
 | 8 | `CLI` | id, command | `CLI_RE` |
 | 9 | `CLI_RE` | the command's id, reply | |
-| 10 | `POST` | id, from a server also the author (first 4 bytes of its id), text | `ACK` |
+| 10 | `POST` | id, from a server also the author (first 4 bytes of its key as the server knows it, section 16), text | `ACK` |
 | 11, 12 | `INTRO`, `INTRO_RE` | only in `ANON` and `ANON_RE`, section 17 | |
 | 13 | `NEW` | id; the first packet of a pair between companions (section 17) | `ACK` |
 
@@ -899,8 +903,9 @@ ISK   = KDF("cpace", x-coordinate of y_C · y_R · g, Y_C, Y_R, id_C, id_R, E, s
 
 LOGIN1 = id4 ‖ [Y_C]                    in the INTRO; no Y_C if the user gave no password
 LOGIN2 = Y_R1 ‖ Y_R2 ‖ ...              in the INTRO_RE, after the route (17); empty if there was no Y_C
-LOGIN3 = id4 ‖ since4 ‖ t_1 ‖ t_2 ...   t_i  = KDF("login.c", ISK_i; 8)
-RESP   = id4 ‖ 0 ‖ [KDF("login.s", ISK; 8)] ‖ time4 ‖ admin1 ‖ permissions1 ‖ level1        or  id4 ‖ 1: refused
+LOGIN3 = id4 ‖ since4 ‖ t_1 ‖ t_2 ... ‖ [V_C ‖ KDF("login.v1", s, salt16, id_C, id_R, E; 8)]        t_i = KDF("login.c", ISK_i; 8)
+RESP   = id4 ‖ status1 ‖ [KDF("login.s", ISK; 8)] ‖ time4 ‖ admin1 ‖ permissions1 ‖ level1        status: 0 in, 2 in without
+                                                  a right password (no tag), 1 refused (nothing follows)
 ```
 
 - `map` is the simplified SWU map of RFC 9380 (6.6.2, with `Z` = −12 from 8.3). The sign of its y-coordinate is left open,
@@ -913,6 +918,10 @@ RESP   = id4 ‖ 0 ‖ [KDF("login.s", ISK; 8)] ‖ time4 ‖ admin1 ‖ permiss
   right. Now a guess ends in a `LOGIN3` with wrong tags; the server counts it, together with those of version 1, and while there were
   too many it does not answer an `INTRO` that has a `Y_C`.
 - The tag in the `RESP` shows that the server knows the password too. A client that does not find it treats the login as refused.
+- **The version 1 key.** `V_C` is the client's version 1 public key and `s` the secret it shares with the server's (32 bytes, as version 1
+  calculates it). With them the server knows the client under the same key as in version 1: rights, read position and the author of its
+  posts are the same in both. A client leaves them out if it has no version 1 key, or if a very long route leaves no room; then its
+  key at the server is `id_C`, and no version 1 packet may ever be accepted under that entry. A wrong proof ends the login.
 - `since` is the time from which a room server is to send posts; 0 at others.
 - The server refuses with a `RESP` only if that needs no flood; otherwise it stays silent.
 - The password never travels, in clear or encrypted, so a login in epoch 0 is as safe as any later one.
@@ -921,8 +930,9 @@ RESP   = id4 ‖ 0 ‖ [KDF("login.s", ISK; 8)] ‖ time4 ‖ admin1 ‖ permiss
 - **Without a password:** no shares and no tags. The server knows the client by its key: it keeps the permissions it has, and
   a stranger becomes a guest where guests need no password.
 - **Every login makes a new pair**, through an introduction (17). `LOGIN3` is the first `DATA` of it.
-- Permissions given by a login belong to the client's id. The server names a v2 client by it wherever version 1 has the
-  32-byte public key, for example in `setperm`. No version 1 packet may ever be accepted under such an entry.
+- **Posts.** A room server sends each member the posts since its read position, one at a time, the next when one is acknowledged, as in
+  version 1. To a member whose last login was in version 1 it sends them in version 1.
+- A login that gets no answer is over; nothing of it is repeated by itself.
 
 ## 17. Anonymous requests and introductions
 
@@ -962,8 +972,8 @@ packet. So both know a route after two floods.
    existing pair with `I` stays as it is. The same `INTRO` again (the same `E`) gets the same `salt16`, so that a copy does not
    put another pair in place of the one `I` is about to use.
 2. `I` starts the pair from `RK_0` as epoch 0 (13.2) and sends its first `DATA`: `LOGIN3`, a guest's first request, or
-   between companions a `NEW`. Without the `NEW`, `R` would go on under the old keys until `I`'s user writes something; so `I` repeats it, at most
-   twice, until it is acknowledged or a packet of `R` opens under the new pair.
+   between companions a `NEW`. Without the `NEW`, `R` would go on under the old keys until `I`'s user writes something. It is sent once: if it is lost,
+   the next text of `I` does the same.
 3. When that packet opens, `R` turns the pending pair into the pair, replacing an older one.
 
 **Both at once.** If two companions introduce themselves to each other at the same moment, each would end with the pair the
