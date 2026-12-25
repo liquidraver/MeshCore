@@ -1,11 +1,21 @@
 # MeshCore packet v2
 
-> **Status:** draft 0.11, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), texts between
-> two companions with their ratchet, routes and acknowledgements (13 to 15, 24), and introductions between companions (17).
-> Design only: the post-quantum axis, anonymous requests and logins to servers, channels.
+> **Status:** draft 0.12, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), texts between
+> two companions with their ratchet, routes and acknowledgements (13 to 15, 24), introductions between companions (17), and
+> the MIKE ratchet beside the P-384 one, up to its second step (19). Design only: anonymous requests and logins to servers,
+> channels.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
-> **What changed since draft 0.10**, found by implementing introductions between companions (17):
+> **What changed since draft 0.11**, found by implementing the MIKE ratchet (19):
+> - *Both sides say in every `DATA` that they take part* (`PQ`, bit 4 of `fe`). Before, only an advert told, and with the
+>   setting `on` the advert with `MIKEH` was never sent, because `LINK` and `MIKEH` do not fit into one: the ratchet would
+>   not have started. A pair made by an introduction had no advert at all.
+> - *`MIKEH` is no longer needed.* The pieces of `I` travel in packets that both P-384 identities authenticate, which is as
+>   strong as the signature of the advert. A `MIKEH` that was heard is still checked.
+> - *After a reboot* a node calculates its own MIKE public key again even if its next step is ready: the peer still needs the
+>   pieces.
+>
+> **What changed from draft 0.10 to 0.11**, found by implementing introductions between companions (17):
 > - *An introduction to a companion carries the link to the version 1 key*, so it can come from a v2 key the other side does
 >   not know, and one advert is enough for a pair.
 > - *Each attempt has its own one-time key.* Draft 0.10 kept one over all attempts, but then the packets are identical and
@@ -493,7 +503,7 @@ and 82 ms on an ESP32-S3, measured, against 18 ms (with the nRF52840's CryptoCel
 |---|---|
 | 1..0 | role: 0 companion, 1 repeater, 2 room server, 3 sensor |
 | 2 | `FWD`: forwards v2 packets (for display; no rule depends on it) |
-| 3 | `PQ`: takes part in the post-quantum exchange; an advert without `LINK` then carries `MIKEH` (section 19) |
+| 3 | `PQ`: takes part in the post-quantum exchange; an advert without `LINK` can then carry `MIKEH` (section 19) |
 | 4 | `V2O`: accepts only v2 (section 24) |
 | 5 | `R`: parity of the y-coordinate of the signature's nonce point, for recovery; 0 in the signed bytes |
 | 7..6 | reserved, 0 |
@@ -628,7 +638,7 @@ body  = pid2 ‖ ad ‖ SIV(k_n, H ‖ pid2 ‖ ad, inner)
 | `fe` flag | Meaning |
 |---|---|
 | bit 3 `GEN` | the lowest bit of the sender's MIKE generation (section 19); 0 in a pair without MIKE |
-| bit 4 | reserved, 0 (`ACKC` is sent only in an `ACK`, section 15) |
+| bit 4 `PQ` | "I take part in the MIKE ratchet" (section 19); in every `DATA` once the node has its own MIKE key |
 | bit 5 `PQH` | "I have `RQ'` of the next MIKE step on flash", so also "I hold your MIKE key", if you sent one (section 19) |
 | bit 6 `MK` | `fem` is present |
 | bit 7 `V2O` | "I accept only v2 from you" (section 24) |
@@ -732,7 +742,8 @@ twice; pairs did get stuck when the candidate was not on flash before `ACKC`.
 4. write the pair state to flash, then send, acknowledge or act under the new epoch.
 
 **Precomputed.** The side whose turn it is computes `RK'` when it draws its candidate, the other once it has decoded
-it. `RK'` waits in RAM until the ratchet (after a reboot it is computed again from flash). A packet of the next epoch
+it. A node with one thread does this while nothing is expected: right after sending it has to turn its radio to receive,
+and on the bench a calculation at that moment cost the acknowledgement. `RK'` waits in RAM until the ratchet (after a reboot it is computed again from flash). A packet of the next epoch
 then costs a few `KDF` calls to try, so a forged one costs hardly more than any other. A P-384 `ECDH` takes 208 ms on an
 nRF52840 in software (51 ms on its CryptoCell) and 108 ms on an ESP32-S3, measured; two per step.
 
@@ -1014,7 +1025,8 @@ root key `RQ`, its own next keys, turns and flag, and turns once in a while. The
 (13.3). This is nextgens' design. Draft 0.4 mixed the MIKE secret into the X25519 ratchet instead: both sides then
 had to agree beforehand which ratchet it goes into, and the two kinds of key competed for the same 2 bytes.
 
-**The MIKE keys.** A node that sets `PQ`, and whose peer's advert sets `PQ`, takes part. The number of steps a pair
+**The MIKE keys.** A pair takes part when both nodes do. Each says so with the flag `PQ` in every `DATA`, and a piece in an
+`ACK` says it too; a node sends no pieces before it knows this of its peer. The number of steps a pair
 has made is its *generation* `g`, starting with 0. A key belongs to its generation, not to an epoch, and is sent across
 as many epochs as it takes:
 
@@ -1026,8 +1038,8 @@ as many epochs as it takes:
 with `d1 = mdh(m'_X, K_Y)`, `d2 = mdh(m'_X, I_Y)` and `d3 = mdh(i_X, K_Y)` kept from `Y`'s last step: the step of
 13.5, with MIKE. `K_Y` is the fresh key `Y` brought on its last turn, or `I_Y` before its first. Turns run as in 13.5:
 the node with `id_lo` brings the key of the 2nd step, then they alternate. At the 2nd step `K_Y` is `I_Y`, so `d1` and
-`d2` are the same exchange, and `d3` is the `mk` of the 1st step. Each `I` is checked against the `MIKEH` of its
-owner's advert before it is used. A key is 80 bytes, 40 symbols of the code of 13.4, all of them recovery symbols:
+`d2` are the same exchange, and `d3` is the `mk` of the 1st step. Each `I` arrives in
+packets that both P-384 identities authenticate; if an advert of its owner with `MIKEH` was heard, it has to match as well. A key is 80 bytes, 40 symbols of the code of 13.4, all of them recovery symbols:
 equation `m` has the coefficients `KDF("fec.m", pid, LE16(m); 40)`. `m` and `pid` are those of the `DATA` packet that
 carries the piece; in an `ACK`, `m` is `0x8000 + n` and `pid` the id of the acknowledged message. The receiver keeps
 the equations it collects, at most `FEC_MAX_M`, across epochs, until the generation ends.
@@ -1116,8 +1128,8 @@ from the 1st step on, a broken P-384 key alone is not enough to forge messages i
 their MIKE identity, and every later step proves it again. A thief who copied a node's flash can pose as that node,
 but not as its contacts towards it, so they cannot sit unnoticed between the two. What is left:
 
-- *First contact.* `I` is checked against `MIKEH`, which only the P-384 signature of the advert protects. Someone who
-  can forge that signature with a quantum computer before the first contact can put in a `MIKEH` of their own and
+- *First contact.* `I` is protected by P-384 alone, through the packets that carry it or the signature over its `MIKEH`.
+  Someone who can break P-384 with a quantum computer before the first MIKE step can put in an `I` of their own and
   stays between the two nodes. A code shown in person can carry `KDF("mike.fp", I; 16)`, which closes this.
 - *A restarted pair* (13.7) starts again with generation 0, and its 1st step uses the stored `I`, so it is verified
   as soon as that step is made. Until then, a node shows a contact whose `I` it had stored as not verified, and it
@@ -1155,7 +1167,8 @@ although no pair got stuck.
 step on, `mk` takes two new shared secrets (one at the 2nd), about 4.6 s on the nRF52840 and 3.1 s on the ESP32-S3,
 one after the other on the same stack (the third is kept from the step before). Two rules follow:
 
-- a computation interrupted by a reboot starts again from what is on flash;
+- a computation interrupted by a reboot starts again from what is on flash. A node that was about to step calculates the
+  public half of its own fresh key again as well: it is not stored, and the peer may still need pieces of it;
 - a node computes for one pair at a time, and other pairs wait, because each computation needs the whole stack below.
 
 In the model, an `mk` that took as long as 20 messages only made its step come later.
