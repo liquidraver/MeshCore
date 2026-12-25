@@ -1,11 +1,16 @@
 # MeshCore packet v2
 
-> **Status:** draft 0.9, 2026-12-25. The relay rules (Part B and the advert check of section 12) were tried over the
-> air on three nodes. The rest is design only: the pair rules of section 13 were checked with a model (loss, reboots,
-> lost state, replays), not on hardware.
+> **Status:** draft 0.10, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), and texts between
+> two companions with their ratchet, routes and acknowledgements (13 to 15, 24). Design only: the post-quantum axis,
+> logins, introductions, channels.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
-> **What changed since draft 0.8**, found by implementing conversations:
+> **What changed since draft 0.9**, from the first users' point of view:
+> - *One setting with three values: `off`, `on`, `enforce`* (24). With `on`, a node uses v2 with contacts that speak it and
+>   falls back to version 1 when v2 does not get through; it advertises in both. Refusing version 1 from a contact that
+>   speaks v2, which drafts up to 0.9 did by themselves after the first ratchet, is now what `enforce` does.
+>
+> **What changed from draft 0.8 to 0.9**, found by implementing conversations:
 > - *Tags no longer cover the route and the region codes* (6.2, 8). A region code is computed from the body, and the body
 >   ends in the tag, so a tag over the codes could not be computed: no encrypted packet could be sent to a region.
 > - *Said exactly now:* the numbers of the inner types, the flags of a `TEXT`, how a `PATH` is laid out (14, 15), and what
@@ -214,7 +219,7 @@ after some messages, the pair moves to a fresh epoch without any extra packet.
 | forward secrecy | a key stolen later does not open messages recorded earlier |
 | post-compromise security | after a key is stolen, the pair heals once fresh keys have been exchanged |
 | replay | an old packet recorded and sent again |
-| pinned | a contact from which only v2 is accepted, and to which only v2 is sent |
+| `on`, `enforce` | the settings of section 24: v2 where possible, or nothing but v2 with nodes that speak it |
 | duplicate table | the list relays keep of packets they have already forwarded |
 
 ---
@@ -499,11 +504,12 @@ and 82 ms on an ESP32-S3, measured, against 18 ms (with the nRF52840's CryptoCel
 unless the old key says so. In `LINK`, `sig_V` is the Ed25519 signature that the node's version 1 key `V` makes over
 its v2 key. A receiver looks for version 1 contacts whose key starts with `V[0:4]`, verifies the signature, and from
 then on treats the v2 identity as that contact (section 24). An advert with `LINK` has no name, no position and no
-`MIKEH` (data 71 bytes); the MIKE identity is not used until an advert with `MIKEH` has arrived. For `T_LINK` after a
-node made its v2 identity, every second advert it sends carries `LINK`, starting with the first; the ones between bring
-the name, the position and `MIKEH`. Flooded and zero-hop adverts are counted separately, because a server's timers run
-in a fixed ratio and one kind could otherwise always get the same turn. Answers to `CONTROL` are not counted and carry
-no `LINK`. A node that saw no `LINK` shows the
+`MIKEH` (data 71 bytes); the MIKE identity is not used until an advert with `MIKEH` has arrived. With the setting
+`on` (24) every v2 advert carries `LINK`, because the name and the position are in the version 1 advert sent with it. With
+`enforce` there is no version 1 advert: for `T_LINK` after the identity was made every second advert carries `LINK`,
+starting with the first, and the ones between bring the name, the position and `MIKEH`. Flooded and zero-hop adverts are
+counted separately, because a server's timers run in a fixed ratio and one kind could otherwise always get the same turn.
+Answers to `CONTROL` are not counted and carry no `LINK`. A node that saw no `LINK` shows the
 v2 identity as a new contact. A link is only as strong as the version 1 key: whoever holds that key can link it to a
 v2 key of their own, so an app shows a linked contact as linked, not as verified in person.
 
@@ -1252,75 +1258,66 @@ because the receiver expects it.
 
 ## 24. Coexistence with version 1
 
-**In short:** a contact switches to v2 once v2 has been seen to work both ways, without extra packets for the test.
-After the first ratchet it is *pinned*: v2 only, in both directions, and only the user can undo that.
+**In short:** the user chooses `off`, `on` or `enforce`. With `on`, v2 is used with contacts that speak it and version 1
+whenever v2 does not get through, so nobody is lost. With `enforce`, a contact known to speak v2 gets nothing else.
 
 A node that speaks v2 keeps its version 1 stack and its version 1 key as they are. A v2 identity has its own key, so a
-v2 advert belongs to a version 1 contact only through a `LINK` that the contact's version 1 key signed (12); until
-then the two are separate contacts. A contact known only by its v2 key has no version 1 key, so it starts in state
-**v2**. While no place for its pair is free (13.2), nothing can be sent to it, and the app says so. Each contact is in
-one of four states:
+v2 advert belongs to a version 1 contact only through a `LINK` that the contact's version 1 key signed (12). The contact
+stays what it was, with its version 1 key and its stored version 1 advert; the v2 key is kept beside it, and the app may
+mark it, for example with "(v2)" after the name.
 
-| State | Entered when | We send | We accept from it |
+| | `off` | `on` | `enforce` |
 |---|---|---|---|
-| **v1** | default for a contact with a version 1 key | version 1 | both |
-| **trial** | an accepted v2 advert linked to the contact (12), or a `DATA` that opened under its v2 key | version 1, and now and then one attempt as v2 (below); answers to v2 packets always as v2 | both |
-| **v2** | proof that the contact received a v2 packet of ours, or its `V2O` in a `DATA` or a v2 advert; default for a contact without a version 1 key | v2 only | both |
-| **pinned** | a `DATA` that opened, or an `ACK` that matched, under keys of epoch 1 or later | v2 only | v2 only |
+| Adverts | version 1 | both kinds | v2 only |
+| Contacts whose v2 key we have | version 1 | v2, or version 1 where v2 does not get through | v2 only; their version 1 packets are dropped |
+| Other contacts | version 1 | version 1 | version 1 |
+| v2 packets received | dropped, not relayed | read and relayed | read and relayed |
+
+**Which version a text goes out in, with `on`.** Each contact with a v2 key is in one of three states:
+
+| State | Entered when | A text goes out as |
+|---|---|---|
+| **trial** | an accepted `LINK` | version 1, and now and then one attempt as v2 (below) |
+| **v2** | proof that the contact received a v2 packet of ours | v2; after two attempts without an answer, version 1, and the contact is back in **trial** |
+| **v2 only** | its last `DATA` or v2 advert had `V2O` set | v2 only: it would drop version 1. Without `V2O` in a later one, back to **v2** |
 
 **Trial.** A trial sends nothing that would not be sent anyway. At most once per `T_TRY`, one direct attempt of a
 message goes out as v2 instead of version 1, and separately one flooded attempt; the other attempts stay version 1.
+After a fall back from **v2** the first trial waits for `T_TRY`, so the messages that follow are not delayed.
 A direct trial needs a stored route with hashes of at least 2 bytes. Only a `TEXT`, or a login (as an introduction,
 section 17), is used for a trial, never a `CLI` command, because its version 1 retry would run it again. The two
-forms of a text carry the same timestamp, and the receiver treats them as one message: it delivers the first and
+forms of a text carry the same timestamp, and the receiver treats them as one message: it shows it once and
 only acknowledges the second. The sender waits for the answer as long as version 1 does, and a later answer still
-counts. A contact enters trial only while a place for its pair is free (`N_PAIR`, 13.2).
+counts. A contact without a free place for its pair (`N_PAIR`, 13.2) stays on version 1.
 
 **Proof** is any packet that authenticates and that the contact could only send after it had received one of ours:
 an `ACK`, an answer (`RESP`, `INTRO_RE`, `LOGIN2`), a `PATH` that acknowledges or that came direct in return for
-ours (section 15), or a packet of the next epoch. So the side that answered a trial gets its proof as well.
-A v2 advert is no proof: anyone can record it and send it again somewhere no relay speaks v2, and the contact would
-become unreachable.
+ours (section 15), or a packet of epoch 1 or later. So the side that answered a trial gets its proof as well.
+A v2 advert is no proof: anyone can record it and send it again somewhere no relay speaks v2.
 
-**Pinned.** A packet under keys of epoch 1 proves that the contact received v2 packets of ours. The contact may still
-lack such proof itself, if it made the first step (13.5); the `V2O` in our next `DATA` then tells it to send v2 only.
-From then on version 1 is refused, and a forged version 1 message, whose check is only 2 bytes long, no longer gets
-through:
+**What `on` does not protect against.** Someone who can block v2 packets keeps the pair on version 1, whose check is only
+2 bytes long, and can forge version 1 messages as today. That is the price of never losing a contact, and why `enforce`
+exists.
 
-- Version 1 messages, requests, logins and commands under a pinned contact's key are dropped. The node may tell its
-  user that this happened, at most once a day per contact. The notice proves nothing, since anyone can cause it.
-- A version 1 advert of a pinned contact may update its name and position, because it is signed with the linked
+**`enforce`.** A node sets `V2O` in its adverts and in every `DATA`, so the other side stops trying version 1:
+
+- Version 1 messages, requests, logins and commands under the key of a contact with a v2 key are dropped. The node may
+  tell its user that this happened, at most once a day per contact. The notice proves nothing, since anyone can cause it.
+- A version 1 advert of such a contact may update its name and position, because it is signed with the linked
   version 1 key. It never changes the state or the route.
-- The pin is stored with the contact, not with the pair, and stays when the pair is lost or starts again (13.7). A
-  server that drops a client forgets its pin and its MIKE identity too; the client's permissions are gone with it,
-  and it has to log in again.
-- Only the user removes a pin, for example after the contact went back to older firmware. An app must not suggest it
-  because a message failed: whoever blocks v2 packets would only have to wait for a tap.
-- A user can pin a contact by hand before the first message, for example when adding it from a code shown in person.
-  Without that, someone who blocks every v2 packet before the first ratchet keeps the contact on version 1, where it
-  is today.
-- A node sets `V2O` in every `DATA` to a pinned contact, so a contact that has no proof yet stops sending
-  version 1 as soon as one such packet opens. This is safe to believe without proof: version 1 would be
-  refused anyway.
+- There is no fall back: a message that v2 does not deliver fails, and the app must not suggest leaving `enforce` because
+  of it: whoever blocks v2 packets would only have to wait for a tap.
+- Contacts without a v2 key are reached in version 1 as before. A node that shall not speak version 1 at all needs
+  contacts that all have one.
+- It asks for v2 from the first `LINK` on, without proof. Where relays do not pass v2, such a contact cannot be reached.
 
-From the states v2 and pinned a node never goes back to version 1 by itself; a message that cannot be delivered fails.
+**Adverts.** With `on` a node sends a version 1 advert and, 15 seconds later, a v2 advert in the same mode (flood or
+zero hop): servers automatically as often as today, companions when their user asks. With `enforce` it sends the v2 one
+alone, and a version 1 advert only by hand, one at a time: on the CLI with `advert.v1`, in an app with a command of its own
+(section 26).
 
-**Adverts.** A node that speaks v2 sends its adverts as v2 only. No rule between two v2 nodes depends on a version 1
-advert.
-
-- A server (repeater, room server, sensor) sends all its automatic adverts as v2, as often as today.
-- A companion sends adverts only when its user asks, as today, in the mode the user chose (flood or zero hop).
-- A version 1 advert is sent only by hand, one at a time: on the CLI with `advert.v1`, in an app with a command of its
-  own (section 26). It is for nodes that do not speak v2: without it, those that do not know this node yet do not see
-  it, and those that do no longer get news of its name and position.
-- Version 1 relays drop every v2 packet, so a v2 advert reaches only as far as relays that speak v2 (section 25). So do
-  the v2 packets of a conversation, so a v2 advert carried further would not help: the two nodes could not talk v2
-  over that path anyway. Version 1 relays also check advert signatures, so v2 content in version 1 framing would not
-  pass them either.
-
-**A node can be set to v2 only.** It then sets `V2O` in its adverts and in every `DATA`, sends no version 1 packets,
-not even an advert by hand, and ignores those of others, except that it relays them if it is a relay. This is off
-by default while meshes are mixed; it suits private groups now, and can become the default once most nodes speak v2.
+Version 1 relays drop every v2 packet, so v2 reaches only as far as relays that speak v2 (section 25). They also check the
+signature of adverts.
 
 Channels follow their mode instead (18.3).
 
@@ -1356,7 +1353,7 @@ The firmware maps v2 onto today's frames:
   login exchange, the introductions and the post-quantum exchange itself.
 
 The existing advert command sends a v2 advert. New optional frames expose what is new: setting a channel's mode first,
-sending a version 1 advert, pinning and unpinning a contact and the v2-only setting (section 24), "start again" for a
+sending a version 1 advert, the setting of section 24, "start again" for a
 contact and the question on the other side (13.7), later the pair's epoch, its post-quantum status, a contact that is
 not verified or sent another MIKE identity (section 19), and verified channel senders. An app that does not know them
 ignores them.
