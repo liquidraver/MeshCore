@@ -1151,6 +1151,9 @@ each chip; key pairs and shared secrets bit-identical to the reference code from
 | nRF52840, 64 MHz | 0.30 s | 2.3 s | 27 KB |
 | ESP32-S3, 240 MHz | 0.20 s | 1.55 s | 27 KB |
 
+The stack can be halved: with 5 stored pairs of points in the 2-isogeny chain instead of 9, and the setup in the places
+the chain does not use yet, the same result takes 13 KB and about 10 % more time (measured in ZephCore).
+
 MIKE's code is at most about 56 KB on the nRF52840 and 76 KB on the ESP32-S3, plus 12 KB for SHAKE (sizes before
 unused functions are removed).
 
@@ -1174,7 +1177,7 @@ one after the other on the same stack (the third is kept from the step before). 
 In the model, an `mk` that took as long as 20 messages only made its step come later.
 
 MeshCore's firmware runs in one main loop, which must not stop for seconds: a build sets `PQ` only if it can run
-MIKE in a task of its own, below the main loop's priority, with 27 KB of stack. Boards without an operating system
+MIKE in a task of its own, below the main loop's priority, with 13 KB of stack or more. Boards without an operating system
 or without that memory do not set `PQ` and lose nothing else.
 
 **Constant time.** The field routines (multiplication, squaring, addition, subtraction, negation) are assembly
