@@ -3,16 +3,19 @@
 > **Status:** draft 0.14, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), texts between
 > two companions with their ratchet, routes and acknowledgements (13 to 15, 24), introductions between companions (17),
 > the MIKE ratchet beside the P-384 one, up to its second step (19), logins, requests and commands at repeaters, room
-> servers and sensors, room posts, questions without a login (14 to 17), and unsigned channel posts (18). Design only: signed
-> channel posts, discovery.
+> servers and sensors, room posts, questions without a login (14 to 17), unsigned channel posts (18) and
+> discovery (10). Design only: signed channel posts.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
-> **What changed since draft 0.13**, found by implementing channels (18):
+> **What changed since draft 0.13**, found by implementing channels (18) and discovery (10):
 > - *The mode of a channel is part of its name*: a name that ends in ` (v2)` means v2 mode. Every app can set it, and it travels in
 >   today's share links and QR codes.
 > - *A removed nonce closes its own second too.* Before, a post as old as the newest removed one could be replayed.
 > - *One list of nonces for all channels* is enough, and a node whose clock is not set shows posts without the clock window.
 > - *Said exactly now:* the numbers of the inner types, the length of the key in the KDF, and that a `TEXT` starts with the sender's name.
+> - *An answer to `CONTROL` names the version 1 key*, by which today's apps know the node, and nothing but that and how it heard the question.
+> - *Four answers in two minutes*, not one a minute: a second asker would have found nobody. The random delay is counted in airtimes.
+> - *A question can say `since`*, as in version 1.
 >
 > **What changed from draft 0.12 to 0.13**, found by implementing logins at repeaters and room servers:
 > - *The CPace encoding is there* (16): the map to the curve, what goes into the keys, and x-coordinates alone.
@@ -332,7 +335,7 @@ in the body can depend on them, and a relay that wants to misroute a packet can 
 | 4 | `ANON_RE` | `rid4 ‖ r4 ‖ C ‖ T8` | content + 16 | 17 |
 | 5 | `GROUP` | `chan2 ‖ ts4 ‖ r4 ‖ C ‖ T8` | content + 18 | 18 |
 | 6 | `TRACE` | `tag4 ‖ flags ‖ route` | 5 + route | 9 |
-| 7 | `CONTROL` | `want ‖ tag2` | 3 | 10 |
+| 7 | `CONTROL` | `want ‖ tag2 ‖ [since4]` | 3 or 7 | 10 |
 | 8..11 | reserved | forwarded by relays, ignored by endpoints (section 7) | | |
 | 12..15 | reserved | dropped | | |
 
@@ -436,15 +439,23 @@ authenticated: its SNR values are a diagnostic and never feed route choice.
 says how well they heard the question.
 
 ```
-body = want ‖ tag2
+body = want ‖ tag2 ‖ [since4]
 ```
 
 `CONTROL` is sent direct with an empty path and is never forwarded. `want` has bit `r` set for each role `r`
-(section 12) the sender is looking for; `tag2` is random. A node of such a role answers with its `ADVERT`, sent
-direct with an empty path, after a random delay of up to `T_DISC_J`, and at most once per `T_DISC` however many
-requests arrive. That advert carries the field `HEARD` (section 12): the request's `tag2` and the SNR it arrived
-with, so the asker learns the link in both directions, as today. The answer is signed like any advert, so nothing
-new is needed to trust it.
+(section 12) the sender is looking for; `tag2` is random. With `since4` (`LE32`, seconds) only nodes answer
+whose name, position or the like changed at that time or later. A node of such a role answers with an `ADVERT`, sent
+direct with an empty path, after a random delay of up to `T_DISC_J`, and at most `N_DISC` times in `T_DISC` however many
+requests arrive. A node that does not want to be found, or a repeater that does not repeat, does not answer. A `CONTROL` that
+arrives inside a version 1 packet is dropped: it could come from afar.
+
+That advert carries one field, `HEARD` (section 12): the request's `tag2`, the SNR it arrived with, so the asker learns the link
+in both directions, as today, and the node's version 1 key, so that an app of today knows whom it sees. The answer is signed
+like any advert, so it cannot be forged under a known v2 key; the version 1 key in it is the node's own claim, no more than
+in version 1, and links nothing (that takes `LINK`).
+
+One question goes out per search. Version 1 nodes do not understand this one, while nodes with the setting `on` (24) answer
+both, so a node asks in version 1 with `on` and in v2 with `enforce`.
 
 ---
 
@@ -533,7 +544,7 @@ and 82 ms on an ESP32-S3, measured, against 18 ms (with the nRF52840's CryptoCel
 |---|---|
 | 1 `NAME` | UTF-8, at most 32 bytes |
 | 2 `POS` | latitude `LE32`, longitude `LE32`, signed, in 10^-6 degrees |
-| 3 `HEARD` | only in an answer to `CONTROL`: `tag2`, then the SNR of the request in quarter dB, signed (section 10) |
+| 3 `HEARD` | only in an answer to `CONTROL`: `tag2`, then the SNR of the request in quarter dB, signed (1 byte), then the version 1 key (32 bytes) (section 10) |
 | 4 `LINK` | `V[0:4] ‖ sig_V("mcv2/link" ‖ Q_S)`: 68 bytes, the node's version 1 key `V` vouching for its v2 key (below) |
 | 5 `MIKEH` | `KDF("mike.idh", I_S; 16)`: the MIKE identity the node will send (section 19) |
 | others | reserved; a receiver skips a field whose type it does not know |
@@ -1271,7 +1282,7 @@ multiplication itself.
 | `ANON_RE` | bound to the request by `rid`, `z` kept `T_ANS` or `T_ASK` | dropped |
 | `GROUP` | clock window and nonce list (`ts4 ‖ r4`) | a replay within `T_GRP` is shown once more |
 | `TRACE` | duplicate table per leg | a replayed trace runs once more, at most two sends per relay |
-| `CONTROL` | answers at most once per `T_DISC` | answered once more |
+| `CONTROL` | duplicate table; at most `N_DISC` answers in `T_DISC` | answered once more |
 
 ## 21. Parameters
 
@@ -1295,7 +1306,7 @@ Starting values, to be tuned with the reference model.
 | `T_LINK` | how long a node sends `LINK` adverts after making its v2 identity (12) | 30 days |
 | `T_GRP` | channel clock window | ±10 min |
 | `N_GRP` | channel nonces remembered | 64 |
-| `T_DISC`, `T_DISC_J` | discovery answer interval, random delay | 60 s, 2 s |
+| `N_DISC`, `T_DISC`, `T_DISC_J` | discovery answers, in this time; random delay | 4, 120 s, 10 airtimes of the answer |
 
 **Flood RTT.** MeshCore waits 500 ms + 16 airtimes today. On the link of section 2 that is about 5 seconds, while
 answers to floods took 8 to 15, so an asker would have given up, and deleted the key to the answer, before most of
@@ -1337,7 +1348,7 @@ because the receiver expects it.
   claim a route it is not on. 2-byte path hashes make that harder to aim; route choice is the defence.
 - **Relay amplification.** A relay cannot check end-to-end tags, so it forwards a forged or modified packet
   once, like any other new packet. That costs the attacker what sending its own packets costs. A trace is
-  bounded to two sends per relay (section 9), discovery to one answer per `T_DISC` (section 10).
+  bounded to two sends per relay (section 9), discovery to `N_DISC` answers in `T_DISC` (section 10).
 - **Hints and pair ids.** `hint(R)` in `ANON` points to about one node in 256, and never to the caller.
   `pid2` links the packets of one sender in one epoch; it changes at every ratchet and is derived from keys an
   onlooker does not hold.
