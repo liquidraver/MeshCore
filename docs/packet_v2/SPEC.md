@@ -1,12 +1,21 @@
 # MeshCore packet v2
 
-> **Status:** draft 0.12, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), texts between
-> two companions with their ratchet, routes and acknowledgements (13 to 15, 24), introductions between companions (17), and
-> the MIKE ratchet beside the P-384 one, up to its second step (19). Design only: anonymous requests and logins to servers,
-> channels.
+> **Status:** draft 0.13, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), texts between
+> two companions with their ratchet, routes and acknowledgements (13 to 15, 24), introductions between companions (17),
+> the MIKE ratchet beside the P-384 one, up to its second step (19), and logins, requests and commands at a repeater (16, 17). Design
+> only: anonymous requests, room servers, channels.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
-> **What changed since draft 0.11**, found by implementing the MIKE ratchet (19):
+> **What changed since draft 0.12**, found by implementing logins at a repeater:
+> - *The CPace encoding is there* (16): the map to the curve, what goes into the keys, and x-coordinates alone.
+> - *One share for each password of the server.* An app has one field for the password and does not know whether it is the
+>   admin's or the guests'; CPace needs to know which one is meant.
+> - *The client proves first.* If the server did, every `LOGIN2` would tell a guesser whether the guess was right, without a
+>   `LOGIN3` the server could count.
+> - *`INTRO_RE` of a server brings the route*, and `LOGIN3` can travel in a `PATH`: a first login takes two floods, not four.
+> - *Every login starts a new pair*, and a node may keep such pairs in RAM only (13.7, 17).
+>
+> **What changed from draft 0.11 to 0.12**, found by implementing the MIKE ratchet (19):
 > - *Both sides say in every `DATA` that they take part* (`PQ`, bit 4 of `fe`). Before, only an advert told, and with the
 >   setting `on` the advert with `MIKEH` was never sent, because `LINK` and `MIKEH` do not fit into one: the ratchet would
 >   not have started. A pair made by an introduction had no advert at all.
@@ -793,7 +802,7 @@ companions start again when both users agree.
   node that carried on regardless used message keys twice.
 - **A server lost or evicted the pair.** Servers hold a limited number of clients and drop the oldest, so this is
   normal. The client's next login, after one that got no answer, starts with an introduction (section 17), which
-  creates a new pair.
+  creates a new pair. In this draft every login does (16).
 - **A companion lost the pair** (a restored identity, a deleted contact). Either side starts again with an `INTRO`
   (section 17). With the setting `on` (24) this happens by itself: when the attempts of a text in v2 stay unanswered and
   the same text is then acknowledged in version 1, the contact is there but its pair is not, so the sender introduces
@@ -817,7 +826,8 @@ login or a CLI command. Messages carry an id that all their retries share.
 | 2 | `REQ` | id, request type, data | `RESP` |
 | 3 | `RESP` | the request's id, data | |
 | 4 | `PATH` | `plen` and path as in the envelope (6.2); then nothing, or the 4-byte id it acknowledges, or a complete inner type, which is longer (section 15) | see section 15 |
-| 5, 6, 7 | `LOGIN1`, `LOGIN2`, `LOGIN3` | id, password exchange, section 16 | the next step |
+| 5, 6 | `LOGIN1`, `LOGIN2` | only in `INTRO` and `INTRO_RE`, section 16 | |
+| 7 | `LOGIN3` | id, since (`LE32`), tags, section 16 | `RESP` |
 | 8 | `CLI` | id, command | `CLI_RE` |
 | 9 | `CLI_RE` | the command's id, reply | |
 | 10 | `POST` | id, from a server also the author (first 4 bytes of its id), text | `ACK` |
@@ -878,19 +888,41 @@ moves the key exchange forward for 3 bytes, and conversations in which only one 
 **In short:** logging in to a server proves the password without sending it, inside the pair's authenticated
 messages.
 
-The password is proven with CPace, a password-authenticated key exchange (IRTF CFRG draft
-`draft-irtf-cfrg-cpace`), in the inner types `LOGIN1` to `LOGIN3`; its exact encoding is an open point (section 27).
-All three carry the id of `LOGIN1`. The server answers `LOGIN3` with a `RESP` that says whether the login succeeded
-and with which permissions.
+The password is proven with CPace, a password-authenticated key exchange (IRTF CFRG draft `draft-irtf-cfrg-cpace`), over
+P-384. `C` is the client, `R` the server, `E` the one-time key of the client's `ANON` (17), `pw` a password as UTF-8 without
+padding:
 
-- **First login, or the first after the server forgot the client:** `LOGIN1` travels in an `INTRO` and `LOGIN2` in its
-  answer (section 17); `LOGIN3` is the first `DATA` of the new pair. Later logins run inside the pair's `DATA`.
+```
+u     = KDF("cpace.g", pw, id_C, id_R, E; 72) mod p, big-endian        g = map(u)
+y     = generate(64) mod (n − 1), plus 1                               Y = x-coordinate of y · g
+ISK   = KDF("cpace", x-coordinate of y_C · y_R · g, Y_C, Y_R, id_C, id_R, E, salt16; 32)
+
+LOGIN1 = id4 ‖ [Y_C]                    in the INTRO; no Y_C if the user gave no password
+LOGIN2 = Y_R1 ‖ Y_R2 ‖ ...              in the INTRO_RE, after the route (17); empty if there was no Y_C
+LOGIN3 = id4 ‖ since4 ‖ t_1 ‖ t_2 ...   t_i  = KDF("login.c", ISK_i; 8)
+RESP   = id4 ‖ 0 ‖ [KDF("login.s", ISK; 8)] ‖ time4 ‖ admin1 ‖ permissions1 ‖ level1        or  id4 ‖ 1: refused
+```
+
+- `map` is the simplified SWU map of RFC 9380 (6.6.2, with `Z` = −12 from 8.3). The sign of its y-coordinate is left open,
+  because only x-coordinates are used after it. It has to run in constant time, as `u` depends on the password.
+- **One share for each password.** A server can have one for the admin, one for reading and one for guests, and the client does
+  not know which of them its user typed. So the server answers with a share of its own for each one it has set, each with a fresh
+  `y`, always in that order; the client calculates an `ISK` with each and sends all tags. At most one matches. Three shares leave no
+  room for the route in the `INTRO_RE`: such a first login takes four floods.
+- **The client proves first.** A server that sent its own tag with `LOGIN2` would tell anyone who guesses whether the guess was
+  right. Now a guess ends in a `LOGIN3` with wrong tags; the server counts it, together with those of version 1, and while there were
+  too many it does not answer an `INTRO` that has a `Y_C`.
+- The tag in the `RESP` shows that the server knows the password too. A client that does not find it treats the login as refused.
+- `since` is the time from which a room server is to send posts; 0 at others.
+- The server refuses with a `RESP` only if that needs no flood; otherwise it stays silent.
 - The password never travels, in clear or encrypted, so a login in epoch 0 is as safe as any later one.
 - A node that only pretends to be the server (another key, the same name) learns nothing from a login attempt
   but one online guess.
-- A guest login without a password uses the same packets with an empty exchange.
-- Permissions given by a login belong to the pair state and end at logout, or when the server drops the pair. A
-  restarted pair starts without them.
+- **Without a password:** no shares and no tags. The server knows the client by its key: it keeps the permissions it has, and
+  a stranger becomes a guest where guests need no password.
+- **Every login makes a new pair**, through an introduction (17). `LOGIN3` is the first `DATA` of it.
+- Permissions given by a login belong to the client's id. The server names a v2 client by it wherever version 1 has the
+  32-byte public key, for example in `setperm`. No version 1 packet may ever be accepted under such an entry.
 
 ## 17. Anonymous requests and introductions
 
@@ -915,10 +947,14 @@ is an `ANON_RE` with `INTRO_RE`:
 
 ```
 INTRO    = Q_I ‖ data                 data: LOGIN1 to a server; to a companion the value of LINK (section 12)
-INTRO_RE = salt16 ‖ data              salt16 = generate(16); data: LOGIN2 from a server
+INTRO_RE = salt16 ‖ data              salt16 = generate(16); data: from a server plen ‖ path ‖ LOGIN2
 
 RK_0 = KDF("boot.intro", z, ECDH(d_I, Q_R), salt16, id_I, id_R; 32)
 ```
+
+`plen ‖ path` is the route the `INTRO` came by, as in a `PATH` (14), or `plen` = 0xFF alone if it came direct or the route does not
+fit. The client stores it, sends `LOGIN3` direct, and if the `INTRO_RE` came by flood puts it into a `PATH` with the route of that
+packet. So both know a route after two floods.
 
 1. `R` learns the client's key, applies its policy (blocked keys, limits; a companion takes requests only from a contact whose
    version 1 key signed the `LINK`, and with `enforce` asks its user if it has a pair with it), computes `RK_0` and keeps it
@@ -939,8 +975,8 @@ contact does not introduce itself to it.
 yields one answer nobody can use, and recorded messages of the old pair do not open in the new one. An introduction
 takes no packet that the login would not take anyway.
 
-- A server may keep the pairs of guests in RAM only; after a reboot they introduce themselves again. It writes the
-  others to flash after a successful login.
+- A server may keep its pairs in RAM only; after a reboot its clients log in again. So may a client the pairs with servers. That
+  saves the flash writes of the ratchet. A client whose questions stay unanswered several times gives the pair up.
 - **Limits.** Reading an `ANON` costs a P-384 operation, and anyone can send one, so a companion reads at most `R_INTRO` per
   minute. Per minute a server answers at most `R_ANON` anonymous requests, `R_INTRO` introductions of keys it does
   not know, and `R_KNOWN` of each key in its client list. The three are counted separately, so neither a stream of
@@ -1254,7 +1290,7 @@ length; v2 does not pad.
 | Scope, one region | 4 | 2 | −2 |
 | Checksum, every packet | none | 2 | +2 |
 | Key exchange | none | none: 3 bytes of every message and `ACK` of the side whose turn it is, and 2 more in some with MIKE | |
-| First login to a server | anonymous login request | 93 bytes more than the same login in `DATA`, and 20 more in the answer | |
+| First login to a server | anonymous login request | `INTRO` 158 bytes of body, `INTRO_RE` 34 + route + 48 for each password, `LOGIN3` 22 + route + 8 for each password, `RESP` 34 | |
 | Longest text: message, channel post | 160, 160 | 162, 165 | +2, +5 |
 
 Channel texts include the sender's name, as today ("Name: text").
@@ -1443,8 +1479,8 @@ Version 1's raw packets (`RAW_CUSTOM`) have no v2 form; apps that use them keep 
   and about three times the time. Also open: a dedicated squaring routine (about 0.1 s less on the nRF52840), and
   review of the assembly by someone other than its author.
 - **Channel posts without a clock.** A receiver whose clock is not set yet cannot apply `T_GRP`.
-- The exact CPace encoding for login (section 16), and the content of `LOGIN1` for room servers (the time to
-  synchronise from).
+- **CPace** (section 16): the encoding is a proposal and needs review: `E` as the session id, which only the client chooses; one share
+  for each password; x-coordinates only.
 - Advert field types beyond those of section 12, and how today's advert extras map to them.
 - The parameter values, from the reference model and a bench run.
 - The exact frames of section 26.
