@@ -1,11 +1,17 @@
 # MeshCore packet v2
 
-> **Status:** draft 0.8, 2026-12-25. The relay rules (Part B and the advert check of section 12) were tried over the
+> **Status:** draft 0.9, 2026-12-25. The relay rules (Part B and the advert check of section 12) were tried over the
 > air on three nodes. The rest is design only: the pair rules of section 13 were checked with a model (loss, reboots,
 > lost state, replays), not on hardware.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
-> **What changed since draft 0.7**, found by implementing adverts:
+> **What changed since draft 0.8**, found by implementing conversations:
+> - *Tags no longer cover the route and the region codes* (6.2, 8). A region code is computed from the body, and the body
+>   ends in the tag, so a tag over the codes could not be computed: no encrypted packet could be sent to a region.
+> - *Said exactly now:* the numbers of the inner types, the flags of a `TEXT`, how a `PATH` is laid out (14, 15), and what
+>   acknowledges a direct message when no route is stored (15).
+>
+> **What changed from draft 0.7 to 0.8**, found by implementing adverts:
 > - *`LINK` alternates separately for flooded and zero-hop adverts* (12). A server's timers are locked together: with a
 >   flood every 48 hours and a zero-hop advert every 2 in between, one common count gave every flood the same turn, so
 >   distant nodes would have seen only links and no name for 30 days, or never a link.
@@ -64,9 +70,8 @@ automatic adverts go out as v2 (section 24).
 talk, no packet is spent on it, and the code stays small.
 
 1. **Every packet a node acts on is authenticated**, by a 64-bit *tag* or a signature, and every byte that
-   decides how it is handled (kind, route, scope, length, inner type) is covered. The exceptions are the
-   diagnostics, trace and discovery (sections 9 and 10), whose results never feed a decision, and the route and
-   scope of an advert (section 12), so that an advert can be passed on.
+   decides how it is handled (kind, length, inner type) is covered, except route and scope (6.2). The exceptions are the
+   diagnostics, trace and discovery (sections 9 and 10), whose results never feed a decision.
 2. **Replays fail**: every message has its own key from its *epoch* and its number, a window refuses repeats, old
    epoch keys are deleted, and every answer is bound to its question. What is left after a reboot is listed in
    section 20.
@@ -259,9 +264,10 @@ Kinds are listed in section 6.4.
   `hdr ‖ scope ‖ plen ‖ path ‖ body`, sent little-endian. It catches every error of up to three flipped bits
   at this length, so a copy the radio damaged without noticing is dropped instead of being relayed as a new packet.
 
-`hdr ‖ scope` is called **`H`** in the rest of the document. Every tag covers `H` and the whole body, so kind,
-route and scope cannot be changed without the packet failing at its receiver. The one exception is the advert,
-whose signature leaves out route and scope so that it can be passed on (section 12).
+The header byte with its route bits cleared is called **`H`** in the rest of the document. Every tag, and the signature of
+an advert, covers `H` and the whole body, so version, kind and content cannot be changed without the packet failing at its
+receiver. Route and scope are not covered: the region codes are computed from the finished body (section 8), so nothing
+in the body can depend on them, and a relay that wants to misroute a packet can do so anyway.
 
 ### 6.3 Sizes
 
@@ -301,7 +307,7 @@ A relay handles each received v2 packet in this order:
    before the duplicate check, so a damaged copy is neither delivered nor relayed as new.
 2. **Duplicates:** look the packet up in the existing duplicate table by
    ```
-   dup = KDF("dup", H with the route bits cleared, body; 8)
+   dup = KDF("dup", H ‖ scope, body; 8)
    ```
    The path is left out, so the same packet arriving by two routes is one packet. For an `ADVERT` the scope is left
    out as well, because its signature does not cover it: one advert stays one packet whatever its scope. (`TRACE`
@@ -324,7 +330,7 @@ A region is a 16-byte region key, as in MeshCore today (a hashtag region's key c
 a packet for a region is
 
 ```
-code = KDF("scope", region_key, hdr with the route bits cleared, body; 2)
+code = KDF("scope", region_key, H, body; 2)
 ```
 
 read as a little-endian number; `0x0000` becomes `0x0001` and `0xFFFF` becomes `0xFFFE`, so neither is ever
@@ -340,9 +346,9 @@ region key can compute it, so it filters floods and authenticates nothing.
 - **Replies.** A reply to a scoped packet is flooded with the codes of those listed regions whose keys the
   replier holds (it finds them by the same comparison); if it holds none of them, with its default region. A
   reply to an unscoped flood is unscoped.
-- The scope is part of `H`, so the endpoints' tag covers it: a relay that strips or changes a code only stops
-  the packet being delivered, like any other change. The limit of four regions keeps a list from being used to
-  go around relays that limit unscoped floods.
+- The endpoints' tag does not cover the scope (6.2): a relay that strips or changes a code sends the packet elsewhere, but
+  cannot change what it says. The limit of four regions keeps a list from being used to go around relays that limit
+  unscoped floods.
 
 ## 9. Trace
 
@@ -369,7 +375,7 @@ A node that receives a trace with `i < 2L - 1`:
 
 1. expects the hop `r_i` if `i < L` (leg 0, outbound), or `r_(2L-2-i)` otherwise (leg 1, the way back);
 2. if its own hash is the one expected, looks the trace up in the duplicate table by
-   `KDF("dup", H with the route bits cleared, body, leg; 8)`;
+   `KDF("dup", H, body, leg; 8)`;
 3. if it is new: marks it, appends its SNR, recomputes `chk` and forwards it. Otherwise it drops it.
 
 At `i = 2L - 1` the trace is back, and the sender matches `tag4`.
@@ -444,7 +450,7 @@ signature and checks it against 4 bytes of the node's id. Fields are labelled so
 
 ```
 body = id4 ‖ ts4 ‖ sig96 ‖ data              id4 = id_S[0:4]
-sig  = sign_S(hdr with the route bits cleared ‖ id4 ‖ ts4 ‖ data with R cleared)
+sig  = sign_S(H ‖ id4 ‖ ts4 ‖ data with R cleared)
 ```
 
 The signature covers the kind and the whole body: a byte appended, removed or changed makes the check below fail. It
@@ -775,18 +781,20 @@ companions start again when both users agree.
 **In short:** the first byte inside every `DATA` packet says what it is. Onlookers cannot tell a text from a
 login or a CLI command. Messages carry an id that all their retries share.
 
-| Inner type | Content | Answered by |
-|---|---|---|
-| `TEXT` | id, flags, text (at most 162 bytes, 22) | `ACK` |
-| `REQ` | id, request type, data | `RESP` |
-| `RESP` | the request's id, data | |
-| `PATH` | a path; then either nothing, or an id it acknowledges, or a complete inner type (section 15) | see section 15 |
-| `LOGIN1`, `LOGIN2`, `LOGIN3` | id, password exchange, section 16 | the next step |
-| `CLI` | id, command | `CLI_RE` |
-| `CLI_RE` | the command's id, reply | |
-| `POST` | id, from a server also the author (first 4 bytes of its id), text | `ACK` |
+| No. | Inner type | Content | Answered by |
+|---|---|---|---|
+| 1 | `TEXT` | id, flags (1 byte, reserved, 0), text (at most 162 bytes, 22) | `ACK` |
+| 2 | `REQ` | id, request type, data | `RESP` |
+| 3 | `RESP` | the request's id, data | |
+| 4 | `PATH` | `plen` and path as in the envelope (6.2); then nothing, or the 4-byte id it acknowledges, or a complete inner type, which is longer (section 15) | see section 15 |
+| 5, 6, 7 | `LOGIN1`, `LOGIN2`, `LOGIN3` | id, password exchange, section 16 | the next step |
+| 8 | `CLI` | id, command | `CLI_RE` |
+| 9 | `CLI_RE` | the command's id, reply | |
+| 10 | `POST` | id, from a server also the author (first 4 bytes of its id), text | `ACK` |
 
-**Message id.** `id` is 4 bytes: the sender's clock in seconds when the message was first sent, raised by one as
+A receiver drops an inner type it does not know, after the pieces and flags of the packet have been taken in (13.3).
+
+**Message id.** `id` is `LE32`: the sender's clock in seconds when the message was first sent, raised by one as
 often as needed so that it is never used twice towards the same peer. Every retry of a message is a new packet with
 a new `n` and the **same** id. It also serves as the message's timestamp. The receiver keeps the last `N_ID` ids of
 a pair it is talking to, and when an id comes again with the same inner type it does not act on it again: it
@@ -820,8 +828,8 @@ flood carries them like a direct one. `st` is the sum of:
 The sender of a message tries the nine possible sums against its unacknowledged messages. So an acknowledgement
 moves the key exchange forward for 3 bytes, and conversations in which only one side talks ratchet as well.
 
-- **A message that arrives direct** is acknowledged with `ACK`, direct along the stored path. A request is answered
-  by its `RESP` or `CLI_RE` alone.
+- **A message that arrives direct** is acknowledged with `ACK`, direct along the stored path, or by flood if none is
+  stored. A request is answered by its `RESP` or `CLI_RE` alone.
 - **A message that arrives by flood** is answered with `DATA`/`PATH`, by flood. It carries the route the message came
   by (from the envelope's `path`) and, in the same packet, the message's id as acknowledgement or the whole
   answer (`RESP`, `CLI_RE`, `LOGIN2`) if it fits. One flood, as with MeshCore's path return today, but sealed.
