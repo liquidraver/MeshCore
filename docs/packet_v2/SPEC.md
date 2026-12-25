@@ -1,13 +1,18 @@
 # MeshCore packet v2
 
-> **Status:** draft 0.14, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), texts between
+> **Status:** draft 0.15, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), texts between
 > two companions with their ratchet, routes and acknowledgements (13 to 15, 24), introductions between companions (17),
 > the MIKE ratchet beside the P-384 one, up to its second step (19), logins, requests and commands at repeaters, room
 > servers and sensors, room posts, questions without a login (14 to 17), unsigned channel posts (18) and
 > discovery (10). Design only: signed channel posts.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
-> **What changed since draft 0.13**, found by implementing channels (18) and discovery (10):
+> **What changed since draft 0.14**, after the first messages on a live mesh (24):
+> - *All tries of a message go out in one version.* Two unanswered direct tries used to turn the rest into version 1, and the chat
+>   for a day. On a route of 6 to 9 hops the direct tries were lost in both versions; the floods that got through were version 1.
+> - *A handshake after each text that version 1 delivered* finds the way back to v2, instead of a trial once a day.
+>
+> **What changed from draft 0.13 to 0.14**, found by implementing channels (18) and discovery (10):
 > - *The mode of a channel is part of its name*: a name that ends in `-v2` means v2 mode. Every app can set it, and it travels in
 >   today's share links and QR codes.
 > - *A removed nonce closes its own second too.* Before, a post as old as the newest removed one could be replayed.
@@ -827,9 +832,8 @@ companions start again when both users agree.
   normal. The client's next login, after one that got no answer, starts with an introduction (section 17), which
   creates a new pair. In this draft every login does (16).
 - **A companion lost the pair** (a restored identity, a deleted contact). Either side starts again with an `INTRO`
-  (section 17). With the setting `on` (24) this happens by itself: when the attempts of a text in v2 stay unanswered and
-  the same text is then acknowledged in version 1, the contact is there but its pair is not, so the sender introduces
-  itself, at most once per `T_TRY` without an answer. The other side answers without asking. This adds no weakness: with
+  (section 17). With the setting `on` (24) this happens by itself: after a text that v2 did not deliver, the introduction is one of the
+  handshakes that follow texts acknowledged in version 1. The other side answers without asking. This adds no weakness: with
   `on`, whoever can suppress v2 packets gets version 1 anyway. With `enforce` nothing restarts by itself, because a restart gives
   up the protection of the old epochs, and a stolen identity key is enough to ask for one: the user of one side chooses
   "start again", the user of the other has to agree. A node SHOULD keep the pair state of a deleted contact while it has
@@ -1304,7 +1308,7 @@ Starting values, to be tuned with the reference model.
 | `N_PEND` | pending introductions | 4 |
 | `T_ANS` | how long an asker keeps `z`, after its last attempt, and a server a pending pair | flood RTT |
 | `T_ASK` | the same between two companions, where a user has to agree (17) | 24 h |
-| `T_TRY` | time between v2 trials with one contact, for direct and flooded attempts separately (section 24) | 24 h |
+| `T_TRY` | how long logins and questions to a server go out in version 1 after one got no answer in v2 | 24 h |
 | `T_LINK` | how long a node sends `LINK` adverts after making its v2 identity (12) | 30 days |
 | `T_GRP` | channel clock window | ±10 min |
 | `N_GRP` | channel nonces remembered | 64 |
@@ -1375,8 +1379,8 @@ because the receiver expects it.
 
 ## 24. Coexistence with version 1
 
-**In short:** the user chooses `off`, `on` or `enforce`. With `on`, v2 is used with contacts that speak it and version 1
-whenever v2 does not get through, so nobody is lost. With `enforce`, a contact known to speak v2 gets nothing else.
+**In short:** the user chooses `off`, `on` or `enforce`. With `on`, v2 is used with contacts that speak it, and version 1
+after a message that v2 did not deliver, until v2 is answered again. With `enforce`, a contact known to speak v2 gets nothing else.
 
 A node that speaks v2 keeps its version 1 stack and its version 1 key as they are. A v2 identity has its own key, so a
 v2 advert belongs to a version 1 contact only through a `LINK` that the contact's version 1 key signed (12). The contact
@@ -1386,26 +1390,36 @@ mark it, for example with "(v2)" after the name.
 | | `off` | `on` | `enforce` |
 |---|---|---|---|
 | Adverts | version 1 | both kinds | v2 only |
-| Contacts whose v2 key we have | version 1 | v2, or version 1 where v2 does not get through | v2 only; their version 1 packets are dropped |
+| Contacts whose v2 key we have | version 1 | v2, or version 1 after a message that v2 did not deliver | v2 only; their version 1 packets are dropped |
 | Other contacts | version 1 | version 1 | version 1 |
 | v2 packets received | dropped, not relayed | read and relayed | read and relayed |
 
 **Which version a text goes out in, with `on`.** Each contact with a v2 key is in one of three states:
 
-| State | Entered when | A text goes out as |
+| State | Entered when | A new text goes out as |
 |---|---|---|
-| **trial** | an accepted `LINK` | version 1, and now and then one attempt as v2 (below) |
-| **v2** | proof that the contact received a v2 packet of ours | v2; after two attempts without an answer, version 1, and the contact is back in **trial** |
-| **v2 only** | its last `DATA` or v2 advert had `V2O` set | v2 only: it would drop version 1. Without `V2O` in a later one, back to **v2** |
+| **trial** | an accepted `LINK` | v2 |
+| **v2** | proof that the contact received a v2 packet of ours | v2 |
+| **v2 only** | its last `DATA` or v2 advert had `V2O` set | v2, always: it would drop version 1. Without `V2O` in a later one, back to **v2** |
 
-**Trial.** A trial sends nothing that would not be sent anyway. At most once per `T_TRY`, one direct attempt of a
-message goes out as v2 instead of version 1, and separately one flooded attempt; the other attempts stay version 1.
-After a fall back from **v2** the first trial waits for `T_TRY`, so the messages that follow are not delayed.
-A direct trial needs a stored route with hashes of at least 2 bytes. Only a `TEXT`, or a login (as an introduction,
-section 17), is used for a trial, never a `CLI` command, because its version 1 retry would run it again. The two
-forms of a text carry the same timestamp, and the receiver treats them as one message: it shows it once and
-only acknowledges the second. The sender waits for the answer as long as version 1 does, and a later answer still
-counts. A contact without a free place for its pair (`N_PAIR`, 13.2) stays on version 1.
+**A message keeps its version.** All tries of a message, direct and flooded, go out in the version of the first one. That a direct
+try is lost says something about the route, not about v2; the flooded tries that follow have to be v2 as well, or v2 never gets
+the way that works. The number of tries is up to the app, as in version 1. And the receiver sees one message in one version,
+not two that it has to recognise as the same.
+
+**Fall back.** When a new text is due and an earlier one was not delivered (no try acknowledged, and the time to wait after the last
+one is over), the new one and those after it go out in version 1. Each of them that is acknowledged shows that the contact
+is there and the route works; the node then sends one **handshake** in v2, and nothing else by itself. The first answer
+to a v2 packet of ours ends this: the next new text is v2 again. Handshakes take turns:
+
+- a `NEW` in the pair the node has (at most 23 bytes): enough if packets were only lost;
+- an `INTRO` (section 17): needed if the contact does not have the pair. It comes first in **trial**, where the contact may never have heard
+  our advert.
+
+A text also goes out in version 1, without being a failure of v2, when the stored route has 1-byte hashes and v2 packets do not
+travel inside version 1, or when the contact has no free place for its pair (`N_PAIR`, 13.2).
+
+A command is never repeated in the other version, because it would run twice.
 
 **Proof** is any packet that authenticates and that the contact could only send after it had received one of ours:
 an `ACK`, an answer (`RESP`, `INTRO_RE`, `LOGIN2`), a `PATH` that acknowledges or that came direct in return for
