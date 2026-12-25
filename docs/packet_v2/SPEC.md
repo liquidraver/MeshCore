@@ -904,8 +904,8 @@ ISK   = KDF("cpace", x-coordinate of y_C · y_R · g, Y_C, Y_R, id_C, id_R, E, s
 LOGIN1 = id4 ‖ [Y_C]                    in the INTRO; no Y_C if the user gave no password
 LOGIN2 = Y_R1 ‖ Y_R2 ‖ ...              in the INTRO_RE, after the route (17); empty if there was no Y_C
 LOGIN3 = id4 ‖ since4 ‖ t_1 ‖ t_2 ... ‖ [V_C ‖ KDF("login.v1", s, salt16, id_C, id_R, E; 8)]        t_i = KDF("login.c", ISK_i; 8)
-RESP   = id4 ‖ status1 ‖ [KDF("login.s", ISK; 8)] ‖ time4 ‖ admin1 ‖ permissions1 ‖ level1        status: 0 in, 2 in without
-                                                  a right password (no tag), 1 refused (nothing follows)
+RESP   = id4 ‖ status1 ‖ [KDF("login.s", ISK; 8)] ‖ time4 ‖ admin1 ‖ permissions1 ‖ level1        status: 0 in,
+                                                                              2 in without a right password (no tag)
 ```
 
 - `map` is the simplified SWU map of RFC 9380 (6.6.2, with `Z` = −12 from 8.3). The sign of its y-coordinate is left open,
@@ -923,7 +923,8 @@ RESP   = id4 ‖ status1 ‖ [KDF("login.s", ISK; 8)] ‖ time4 ‖ admin1 ‖ p
   posts are the same in both. A client leaves them out if it has no version 1 key, or if a very long route leaves no room; then its
   key at the server is `id_C`, and no version 1 packet may ever be accepted under that entry. A wrong proof ends the login.
 - `since` is the time from which a room server is to send posts; 0 at others.
-- The server refuses with a `RESP` only if that needs no flood; otherwise it stays silent.
+- **A server that does not let the client in says nothing**, as in version 1: a wrong password costs no answer. The client waits as long
+  as for any answer.
 - The password never travels, in clear or encrypted, so a login in epoch 0 is as safe as any later one.
 - A node that only pretends to be the server (another key, the same name) learns nothing from a login attempt
   but one online guess.
