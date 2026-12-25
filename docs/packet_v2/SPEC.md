@@ -2,8 +2,8 @@
 
 > **Status:** draft 0.13, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), texts between
 > two companions with their ratchet, routes and acknowledgements (13 to 15, 24), introductions between companions (17),
-> the MIKE ratchet beside the P-384 one, up to its second step (19), logins, requests and commands at a repeater, and posts at a
-> room server (14 to 17). Design only: anonymous requests, sensors, channels.
+> the MIKE ratchet beside the P-384 one, up to its second step (19), logins, requests and commands at repeaters, room
+> servers and sensors, room posts, and questions without a login (14 to 17). Design only: channels, discovery.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
 > **What changed since draft 0.12**, found by implementing logins at repeaters and room servers:
@@ -932,7 +932,9 @@ RESP   = id4 ‖ status1 ‖ [KDF("login.s", ISK; 8)] ‖ time4 ‖ admin1 ‖ p
   a stranger becomes a guest where guests need no password.
 - **Every login makes a new pair**, through an introduction (17). `LOGIN3` is the first `DATA` of it.
 - **Posts.** A room server sends each member the posts since its read position, one at a time, the next when one is acknowledged, as in
-  version 1. To a member whose last login was in version 1 it sends them in version 1.
+  version 1. To a member whose last login was in version 1 it sends them in version 1, and from the first unacknowledged post on to
+  any other: the member may have lost its pair, and version 1 needs none.
+- **What a server sends long after a login**, alerts and subscriptions of a sensor, stays in version 1 for the same reason.
 - A login that gets no answer is over; nothing of it is repeated by itself.
 
 ## 17. Anonymous requests and introductions
@@ -950,6 +952,9 @@ ANON_RE = rid4 ‖ r4 ‖ SIV(KDF("anon.re", z, E, rid, r4; 32), H ‖ rid ‖ r
 - `rid` is the first 4 bytes of the request's `T8`; `r4` is fresh random from the server. Every attempt is a new `ANON` with a
   new `e`: relays would drop a second identical packet as a duplicate. The asker keeps `z` of its last attempt for `T_ANS` to
   open the answer; for an `INTRO` to a companion it keeps `z` for `T_ASK`, because a user may have to agree first.
+- **A question without a login** is a `REQ` (14) in an `ANON`, its answer a `RESP` in the `ANON_RE`. Request types and data are those of
+  version 1's anonymous requests: regions, owner, clock. The asker names the way back in it, and the server answers along it; it
+  answers only what came direct.
 - A server answers only requests that read and change nothing. A replayed request costs one reply that nobody
   else can open.
 
