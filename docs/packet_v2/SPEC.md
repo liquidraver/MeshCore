@@ -1,12 +1,20 @@
 # MeshCore packet v2
 
-> **Status:** draft 0.13, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), texts between
+> **Status:** draft 0.14, 2026-12-25. Tried over the air: the relay rules (Part B), adverts and links (12), texts between
 > two companions with their ratchet, routes and acknowledgements (13 to 15, 24), introductions between companions (17),
 > the MIKE ratchet beside the P-384 one, up to its second step (19), logins, requests and commands at repeaters, room
-> servers and sensors, room posts, and questions without a login (14 to 17). Design only: channels, discovery.
+> servers and sensors, room posts, questions without a login (14 to 17), and unsigned channel posts (18). Design only: signed
+> channel posts, discovery.
 > Comments are welcome on anything; the open points are listed in section 27.
 >
-> **What changed since draft 0.12**, found by implementing logins at repeaters and room servers:
+> **What changed since draft 0.13**, found by implementing channels (18):
+> - *The mode of a channel is part of its name*: a name that ends in ` (v2)` means v2 mode. Every app can set it, and it travels in
+>   today's share links and QR codes.
+> - *A removed nonce closes its own second too.* Before, a post as old as the newest removed one could be replayed.
+> - *One list of nonces for all channels* is enough, and a node whose clock is not set shows posts without the clock window.
+> - *Said exactly now:* the numbers of the inner types, the length of the key in the KDF, and that a `TEXT` starts with the sender's name.
+>
+> **What changed from draft 0.12 to 0.13**, found by implementing logins at repeaters and room servers:
 > - *The CPace encoding is there* (16): the map to the curve, what goes into the keys, and x-coordinates alone.
 > - *One share for each password of the server.* An app has one field for the password and does not know whether it is the
 >   admin's or the guests'; CPace needs to know which one is meant.
@@ -1006,7 +1014,7 @@ be signed by its sender. Each channel has a mode that says which format to post 
 ### 18.1 Posts
 
 A channel is its key, as in version 1: the same `channel_key` serves both formats, and v2 derives its own keys
-from it, so no channel is created or shared anew.
+from it, so no channel is created or shared anew. It goes into the KDF with its own length, 16 or 32 bytes.
 
 ```
 r4   = generate(4)
@@ -1019,15 +1027,18 @@ body = chan2 ‖ ts4 ‖ r4 ‖ SIV(k, H ‖ chan2 ‖ ts4 ‖ r4, inner)
   only if they are sent in the same second with the same 4 random bytes. `ts` is in clear, so onlookers see the
   sender's clock.
 - A receiver drops a post whose `ts` is more than `T_GRP` from its own clock, or whose `ts4 ‖ r4` is in its list
-  of the last `N_GRP` nonces of that channel. When the list is full it also drops posts with a `ts` older than the
-  newest entry it had to remove, so a busy channel does not reopen the door to replays.
+  of the last `N_GRP` nonces of that channel. When the list is full the entry with the oldest `ts` goes, and from then
+  on it also drops posts whose `ts` is not newer than that of the newest entry removed so, so a busy channel does not
+  reopen the door to replays. Entries that `T_GRP` keeps out anyway may go without that. One list for all channels is enough.
+- As long as its clock is not set, a receiver leaves out the comparison with it and shows what the list lets through. A sender
+  whose clock is not set does not post in v2: the others would drop it.
 - `inner` starts with its type:
 
-| Inner type | Content |
-|---|---|
-| `TEXT` | text, at most 165 bytes |
-| `TEXT_SIGNED` | text, at most 68 bytes, and a signature (18.2) |
-| `BIN` | data type (2 bytes, as in version 1's `GRP_DATA`), then at most 163 bytes for apps |
+| No. | Inner type | Content |
+|---|---|---|
+| 1 | `TEXT` | text, at most 165 bytes, the sender's name first as in version 1: `Name: text` |
+| 14 | `TEXT_SIGNED` | text, at most 68 bytes, and a signature (18.2) |
+| 15 | `BIN` | data type (2 bytes, as in version 1's `GRP_DATA`), then at most 163 bytes for apps |
 
 ### 18.2 Signed posts
 
@@ -1045,8 +1056,8 @@ costs 97 bytes and makes the post provable to third parties; the sender chooses 
 ### 18.3 Channel mode
 
 Channel members are anonymous, so a node cannot learn whether all of them speak v2, and a channel cannot switch
-by itself as a contact does (section 24). Each channel a node holds therefore has a mode, stored with the
-channel:
+by itself as a contact does (section 24). Each channel a node holds therefore has a mode: v2 if its
+name ends in ` (v2)`, a space and four characters, otherwise v1.
 
 | Mode | Posts are sent as | Posts shown |
 |---|---|---|
@@ -1283,7 +1294,7 @@ Starting values, to be tuned with the reference model.
 | `T_TRY` | time between v2 trials with one contact, for direct and flooded attempts separately (section 24) | 24 h |
 | `T_LINK` | how long a node sends `LINK` adverts after making its v2 identity (12) | 30 days |
 | `T_GRP` | channel clock window | ±10 min |
-| `N_GRP` | channel nonces remembered, per channel | 64 |
+| `N_GRP` | channel nonces remembered | 64 |
 | `T_DISC`, `T_DISC_J` | discovery answer interval, random delay | 60 s, 2 s |
 
 **Flood RTT.** MeshCore waits 500 ms + 16 airtimes today. On the link of section 2 that is about 5 seconds, while
@@ -1494,7 +1505,8 @@ Version 1's raw packets (`RAW_CUSTOM`) have no v2 form; apps that use them keep 
   instead of 40, and 1.3 to 2.2 times the computing time in their tables. Level III (`p474_593`) has 122-byte keys
   and about three times the time. Also open: a dedicated squaring routine (about 0.1 s less on the nRF52840), and
   review of the assembly by someone other than its author.
-- **Channel posts without a clock.** A receiver whose clock is not set yet cannot apply `T_GRP`.
+- **Channel posts without a clock.** A receiver whose clock is not set yet shows a replay once more after each restart. Is that better
+  than showing nothing?
 - **CPace** (section 16): the encoding is a proposal and needs review: `E` as the session id, which only the client chooses; one share
   for each password; x-coordinates only.
 - Advert field types beyond those of section 12, and how today's advert extras map to them.
