@@ -8,7 +8,7 @@
 > Comments are welcome on anything; the open points are listed in section 27.
 >
 > **What changed since draft 0.13**, found by implementing channels (18) and discovery (10):
-> - *The mode of a channel is part of its name*: a name that ends in ` (v2)` means v2 mode. Every app can set it, and it travels in
+> - *The mode of a channel is part of its name*: a name that ends in `-v2` means v2 mode. Every app can set it, and it travels in
 >   today's share links and QR codes.
 > - *A removed nonce closes its own second too.* Before, a post as old as the newest removed one could be replayed.
 > - *One list of nonces for all channels* is enough, and a node whose clock is not set shows posts without the clock window.
@@ -1068,7 +1068,9 @@ costs 97 bytes and makes the post provable to third parties; the sender chooses 
 
 Channel members are anonymous, so a node cannot learn whether all of them speak v2, and a channel cannot switch
 by itself as a contact does (section 24). Each channel a node holds therefore has a mode: v2 if its
-name ends in ` (v2)`, a space and four characters, otherwise v1.
+name ends in `-v2`, otherwise v1. That fits hashtag channels too: their names have only a-z, 0-9 and hyphens. Their key comes from
+the whole name, so `#test-v2` is another
+channel than `#test`, and everybody who joins it by its name has the same mode.
 
 | Mode | Posts are sent as | Posts shown |
 |---|---|---|
